@@ -17,6 +17,7 @@
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -101,6 +102,66 @@ int main(int argc, char** argv) {
     cudaMemcpy(dwn, wn.data(), D * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(dbo, bo.data(), bo.size() * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(dinj, inj.data(), inj.size() * 4, cudaMemcpyHostToDevice);
+    {   // the 8-bit copy built from E4M3 rows and their BF16 row scales (hc8_convert_fp8, the hc_fp8 pack below 12.0)
+        constexpr int kRows = 40, kCols = 2048;   // 32-value groups, a row's scale, and rows past one warp's run
+        std::mt19937 frng(3);
+        std::vector<uint8_t> codes((size_t) kRows * kCols);
+        std::vector<uint16_t> fscales((size_t) kRows);
+        // any E4M3 code but the NaN form; a scale a row that keeps the decoded values a few units wide
+        for (auto& c : codes) c = (uint8_t) (frng() & 0xff);
+        for (auto& c : codes) if ((c & 0x7f) == 0x7f) c = 0x7e;
+        for (auto& s : fscales) s = bf16(0.001f + 0.01f * (float) (frng() % 100));
+        uint8_t* dcodes = nullptr;
+        uint16_t* dscales = nullptr;
+        cudaMalloc((void**) &dcodes, codes.size());
+        cudaMalloc((void**) &dscales, fscales.size() * 2);
+        cudaMemcpy(dcodes, codes.data(), codes.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(dscales, fscales.data(), fscales.size() * 2, cudaMemcpyHostToDevice);
+        // the host's copy: amax / 127 per 32 values, one f16 a group, q = rint(v / s) clamped to +-127
+        auto f8 = [](uint8_t c) {
+            const float sign = (c >> 7) != 0 ? -1.0f : 1.0f;
+            const int e = (c >> 3) & 0xf, m = c & 7;
+            if (e == 0) return sign * (float) m / 8.0f * std::ldexp(1.0f, -6);
+            return sign * (1.0f + (float) m / 8.0f) * std::ldexp(1.0f, e - 7);
+        };
+        std::vector<int8_t> want_q((size_t) kRows * kCols);
+        std::vector<uint16_t> want_s((size_t) kRows * kCols / 32, 0);
+        for (int r = 0; r < kRows; ++r) {
+            const float rs = f32(fscales[(size_t) r]);
+            for (int g = 0; g < kCols / 32; ++g) {
+                float x[32], amax = 0.0f;
+                for (int i = 0; i < 32; ++i) {
+                    x[i] = f8(codes[(size_t) r * kCols + (size_t) g * 32 + i]) * rs;
+                    amax = std::max(amax, std::fabs(x[i]));
+                }
+                const __half h = __float2half_rn(amax / 127.0f);
+                const float s = __half2float(h);
+                want_s[(size_t) r * (kCols / 32) + g] = __half_as_ushort(h);
+                for (int i = 0; i < 32; ++i) {
+                    const float q = s > 0.0f ? std::min(std::max(std::rint(x[i] / s), -127.0f), 127.0f) : 0.0f;
+                    want_q[(size_t) r * kCols + (size_t) g * 32 + i] = (int8_t) q;
+                }
+            }
+        }
+        int8_t* q = nullptr;
+        uint16_t* s = nullptr;
+        const void* key = K::hc8_register((const uint16_t*) dcodes, kRows, kCols, &q, &s);
+        expect(key != nullptr && q != nullptr, "hc8_register for the FP8 copy");
+        expect(K::hc8_convert_fp8(dcodes, dscales, kRows, kCols, q, s), "hc8_convert_fp8");
+        std::vector<int8_t> got_q(want_q.size());
+        std::vector<uint16_t> got_s(want_s.size());
+        cudaMemcpy(got_q.data(), q, got_q.size(), cudaMemcpyDeviceToHost);
+        cudaMemcpy(got_s.data(), s, got_s.size() * 2, cudaMemcpyDeviceToHost);
+        size_t bad_q = 0, bad_s = 0;
+        for (size_t i = 0; i < want_q.size(); ++i) bad_q += got_q[i] != want_q[i];
+        for (size_t i = 0; i < want_s.size(); ++i) bad_s += got_s[i] != want_s[i];
+        const bool ok = bad_q == 0 && bad_s == 0;
+        std::printf("FP8 -> 8-bit copy: %zu codes and %zu group scales differ from the host's conversion  %s\n", bad_q, bad_s,
+                    ok ? "PASS" : "FAIL");
+        expect(ok, "hc8_convert_fp8's codes");
+        cudaFree(dcodes);
+        cudaFree(dscales);
+    }
     const void* kd = K::hc8_adopt(dwd, LR, D);
     const void* ku = K::hc8_adopt(dwu, D, LR);
     const void* ki = K::hc8_adopt(dwi, HC, D);

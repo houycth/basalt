@@ -138,6 +138,10 @@ int main(int argc, char** argv) {
     if (!bench_only) {
         K::FusedGrArgs fa[TM];
         for (const int gr : {0, 64, 20}) {
+            if (gr > sms) {   // the read needs every CTA resident: a grid past the card's SMs is no test of it
+                std::printf("grid %d skipped: the card has %d SMs\n", gr, sms);
+                continue;
+            }
             K::hc_read_ada_test_grid(gr);
             for (const bool apply : {true, false}) for (const bool apart : {false, true}) for (const bool inject : {true, false}) {
                 if (apart && !apply) continue;

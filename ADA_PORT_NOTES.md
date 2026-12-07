@@ -295,6 +295,73 @@ the fallback so the trap is never launched.
   inside a 4 % pair spread, conv another text); the merge keeps 0.2 GiB fewer experts on the card (18.5 vs 18.7 GiB, a
   second cache shrink at start, not traced). Inkling seed 1: conv +1.7, prose -0.9, struct +3.4 % (one old run).
 
+## Upstream 0.7.1: Qwen4-35B-A3B's int8 packs, NInfer's FP8 mix chain, the GDN chunk ring (merged 2026-12-07)
+- Conflicts in 23 files kept both sides.  New sources of upstream's that the 8.9 pass builds: `kernels_tile` now holds
+  `head_topk.cu` and `q8_mma.cu` (cp.async, bf16/int8 mma, `launch_pdl`: no 9.0 instruction) beside `moe_tile.cu`, all
+  three on `BASALT_CUDA_ARCHS_A`; `prefill_i8` and `fp8_tma` likewise (their Ada forms below).
+- `prefill::i8` (the int8 dense projections of the published Qwen4-35B-A3B pack): `i8_gemm.cu`'s TMA kernel traps below
+  9.0 and `gemm_ada_kernel` runs, the same 32/64/128 x 64/128/256 tiles on cp.async with int8 `mma.sync` and int32 sums
+  over the whole K, scaled once: every row's bits are the TMA form's (the format's own contract), one CTA a tile (no
+  split K or stream-K).  A pack whose dense projections are int8 only now reads its prompt on 8.9; the int8 *decode*
+  paths (`dense_sk`, `dense_tc`'s int8 rows, `native_i8row_mmvq`) needed nothing.
+- `kernels::fp8_tma` (NInfer's row-scaled E4M3 W8A8 GEMM): the block-scaled FP8 mma is the Blackwell "a" instruction, so
+  `fp8_gemm.cu` has an Ada form of `fp8_a8_gemm_f32/_bf16`: the codes decode exactly to f16 on the way into shared
+  memory and the products run on f16 mma with fp32 sums, the token's FP32 and the row's BF16 scales applied once;
+  `fp8_a8_swiglu_bf16` / `fp8_a8_shared_down_f32` (no caller in 0.7.1) say so and stop below 9.0.  `common.cuh`'s
+  transaction barriers and tensor copies trap below 9.0 and its `mma_fp8_e4m3` below 12.0.
+- `hc_fp8` (the pack's E4M3 hyper-connection rows): the mix chain needs the block-scaled mma, so it is off below 12.0
+  (`hc_fp8_mix_ok()`); the loader builds an 8-bit copy of each matrix from the landed codes instead
+  (`hc8_register` + `hc8_convert_fp8`, a plan `after_reads` step) and the decode reads take `hc_read_ada` /
+  `fused_gr_read` on it.  The prompt path still reads the E4M3 rows: `hc_read_f8` and `gr_up_mix_f8` use 8.9's plain
+  E4M3 mma (the 14-bit alignment of its sums is the same trade `prefill::fp8` makes, see "The dense stack") and the hc
+  down product is `fp8_a8_gemm_f32`'s Ada form.  The copies cost ~1/8 more VRAM than the codes alone and are named in
+  `hc8_plan_bytes`.
+- `gdn_prompt.cu` (0.7.1's GDN chunk recurrence, NInfer's pipeline): the mbarrier ring exists from 9.0; below it the
+  producer and the consumers step through the same slots in lockstep (one `__syncthreads()` a half step, the same
+  arithmetic and stripe).  `gdn_gating_proj` keeps its flat form (`dense_ops.cu`).
+- `hc_fused.cu` was rewritten upstream (the down items' sums now travel as tagged words with the int8 row scales, in
+  place of the `lst` bulk copies); the `HC_SM90_ONLY` guards and `fence_proxy_async` were re-applied to the new helper
+  set.  `hc_fused_supported()` still needs a 12.x device, so 8.9 runs `hc_read_ada` / `hc_fused_ada`.
+- `gdn_window.cu`: 0.7.1 removed `GIN` (the computed gates) and reworked the segment kernels (`seg_conv_kernel` +
+  `rec_split_seg_kernel` from `dec_gdn_gates`).  The fork's `REC_NO_CLUSTER` / `REC_CLUSTER_DIMS` trap stubs,
+  `rec_split_tree32_kernel` and the `dec_gdnf_mode()` dispatch were re-applied on top; `kStateOut` is spelled out so the
+  split form leaves the commit's state.  Upstream's `DM_REC_NO_CLUSTERS` is replaced by the fork's macro, which is also
+  true in the host pass of an 89-only build (there `rec_tree32_kernel` would otherwise be launched and missing).
+- `native_mmvq.cu`: 0.7.1's `Q8Planes` gained `row_scales` (the int8-row form).  The Ada planes path (`q8p_w1/q8p_mma`)
+  serves the Q8_0 planes; the int8-row form stays on the chain (its scales are one a row) and `q8p_offset_ada` carries
+  all three fields.
+- `dense_tc.cu`: upstream's `layout_of` now asks `tc_bulk_ok()` before the one-tile and tile layouts, and `wide_ok`
+  (the 9.0-only wide int8-row kernels) too; below 9.0 the persistent cp.async kernel takes every layout, and the pair
+  kernel/bench are skipped.
+- `moe_tile.cu` (Qwen3.6-35B-A3B's decode-window experts): 0.7.1 is the pipelined TMA form, which traps below 9.0;
+  `gate_up_tile`/`down_tile` take `expert_tile.cuh`'s per-tile kernels there again (the shapes the fork ran: 8-entry
+  tiles of 64 rows over three stages below 128 pairs, 16-entry tiles over six above), after `rows_kernel` builds the f16
+  rows.  The tile kernels gained the `x`/`rows` argument (they build those rows themselves now).
+- `src/models/deepseek41/kernels/kernels.cmake`: 0.7.1 pins `deepseek41_kernels` to the Blackwell "a" arch; here it
+  builds for the whole list again (the fork's `attn_index.cu` has the 8.9 index-key form and `engram.cu` compiles as it
+  is), which the `ds41_*` parity tests exercise.  Without it the 89 build had no image for those kernels
+  (`CUDA_ERROR_NO_BINARY_FOR_GPU` at the first launch).
+- Tests: `i8_gemm_epilogue_test` now also compares the product against the few-token GEMV form (a row's bits at every
+  width: T 1 to 5000, 256 and 2048 rows, K 4096 and 512) and `fp8_a8_gemm_test` is new (a double reference on the
+  decoded codes, and a token's rows at every width); `hc8_parity` checks `hc8_convert_fp8`'s codes and group scales
+  against a host conversion.  All pass on an RTX 4060 Ti (34 SMs), which also found: the new
+  `prefill_width_test` passed a *host* weights pointer to the narrow runs (fixed: the device matrix), the segmented-tree
+  cases of `gdn_seg_split_parity` compared against a per-segment `dec_gdn_rec` that was not given the segment's
+  `tree_parent` (fixed), and `hc_read_ada_parity` and `mid_chain_parity` asked for a 64-CTA grid on a card of 34 SMs,
+  more than those kernels' every-CTA-resident rule allows (grids past the SM count are skipped).  `prefill_width_test`
+  shows the one-algorithm pinning works on 8.9 too (all four shapes bit-identical at 37 to 700 rows); a launch the check
+  accepts but cuBLAS refuses now takes `cublasGemmEx` for that width instead of stopping the engine.  The one test that
+  keeps a margin here is `prefill_mmq_mxfp4_test`'s IQ2_XS/IQ2_S gate/up (RMS 1.5e-5 against 1e-5, worst row 3e-4
+  against 1e-4): `mmq_host.cu` sets the stream-K split from the planning card's SMs, so a 34-SM card sums in another
+  order than the 128-SM one the tolerance was measured on; it is the accumulation order alone (IQ2_XXS, the down
+  product, the gathers and the invariance checks all pass).
+- Build: `-DCMAKE_CUDA_ARCHITECTURES=89` and `120`, `-DBASALT_MODELS=all -DBUILD_TESTING=ON`, CUDA 13.1, Windows: both
+  build clean (MSVC 14.44).  `ctest -L cpu` 147 of 147 (1 skipped); `ctest -L gpu` on an RTX 4060 Ti (8.9, 34 SMs) 208 of
+  211, 13 skipped (the pack and two-card tests): the three failures are `ds41_vision_reserve_test` (the WDDM allocation
+  past the free VRAM, as at 0.6.2), `dense_ops_parity`'s old baseline (`bf16_rows_dot` + `gdn_gates` at T = 2048, the
+  tolerance the fork left as it is) and `prefill_mmq_mxfp4_test`'s IQ2_XS/IQ2_S gate/up margin above.  The server's
+  Python tests were not run here (no fastapi/pytest on this machine); the Python sources compile.
+
 ## When a new build fails on the card
 An illegal-instruction or launch failure means a `__trap()` stub was launched: rerun with `CUDA_LAUNCH_BLOCKING=1`
 (and `compute-sanitizer`) to find the kernel, then the runtime predicate that should have excluded it.

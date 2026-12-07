@@ -8,7 +8,7 @@ import unittest
 from serve import frontend
 from serve.models import dialect_for
 from serve.models.qwen import Qwen
-from serve.models.qwen4 import Qwen4, is_qwen4_template
+from serve.models.qwen4 import MARK, Qwen4, is_qwen4_template
 
 # the shape of the Qwen4-35B-A3B template, reduced to what the dialect depends on
 QWEN4 = """\
@@ -38,7 +38,15 @@ QWEN35 = ("{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n' -}}"
           "{%- else -%}{{- '<think>\\n' -}}{%- endif -%}{%- endif -%}")
 
 
+def controls(text):
+    """`text` as the parser reads it when the model writes its tags as control tokens (the Detokenizer's marks)."""
+    for tag, mark in MARK.items():
+        text = text.replace(tag, mark)
+    return text
+
+
 def events(text, thinking=True, tools=None, cuts=()):
+    text = controls(text)
     p = Qwen4().parser(thinking, tools)
     out, last = [], 0
     for c in list(cuts) + [len(text)]:
@@ -119,6 +127,14 @@ class ParserTest(unittest.TestCase):
             r, c, calls = split(events(text, tools=tools, cuts=cuts))
             self.assertEqual((r, c.strip()), ("need the file", ""), cuts)
             self.assertEqual([(x.name, x.arguments) for x in calls], [("read", {"path": "a.py", "n": 3})], cuts)
+
+    def test_a_fence_closed_against_the_thinkings_end_closes(self):
+        # #1306: "```</think>" ends the thinking's last line, so the fence it closes no longer holds the answer
+        text = ("like this:\n```py\nx = 1\n```</think>I'll write it:<tool_call>\n<function=ls>\n</function>\n</tool_call>")
+        tools = [{"name": "ls", "parameters": {"type": "object", "properties": {}}}]
+        for cuts in ((), tuple(range(1, len(text))), tuple(range(2, len(text), 7))):
+            r, c, calls = split(events(text, tools=tools, cuts=cuts))
+            self.assertEqual((c, [x.name for x in calls]), ("I'll write it:", ["ls"]), cuts)
 
     def test_content_then_a_call(self):
         text = "I'll look.<tool_call>\n<function=ls>\n</function>\n</tool_call>"

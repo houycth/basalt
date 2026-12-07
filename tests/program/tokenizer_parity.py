@@ -31,8 +31,8 @@ def load_reference(tdir: pathlib.Path):
 def corpus(tk, big, fuzz_cases=400):
     cases = []
 
-    def add(name, text, special=False, plain=()):
-        cases.append((name, text, special, list(plain)))
+    def add(name, text, special=False, plain=(), cuts=()):
+        cases.append((name, text, special, list(plain), list(cuts)))
 
     base = ["", "Hello, world!", "  leading and trailing  ", "a\n\n\nb", "def f(x):\n\treturn x  # comment\n",
             "你好，世界", "مرحبا", "\U0001f600\U0001f680\U0001f1fa\U0001f1f8",
@@ -59,6 +59,8 @@ def corpus(tk, big, fuzz_cases=400):
     add("chat_plain1", chat, True, [(0, 14)])
     add("chat_plain2", chat, True, [(0, 14), (24, 31), (40, 60)])
     add("chat_plain_all", chat, True, [(0, len(chat))])
+    segmented = "<|im_start|>tool\nline one\n\n  \n<|im_end|>\n<|im_start|>user\nHello world  again<|im_end|>\n"
+    add("chat_cuts", segmented, True, [(17, 29), (58, 76)], [26, 29, 58, 64, 71, 76])
     rng = random.Random(1)
     pools = [
         "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", "0123456789٣²Ⅰ", " \t\n\r  　\u0085\u001c",
@@ -91,10 +93,11 @@ class HuggingFace:
         self.hf, self.tk = HF.from_file(path), tk
         self.cases = self.encode_bad = self.decode_bad = 0
 
-    def ids(self, name, text, special, plain):
-        """Hugging Face's ids for the case (the reference's when it has plain spans), the reference checked against them."""
-        ref = self.tk.encode(text, parse_special=special, plain=plain)
-        if plain:
+    def ids(self, name, text, special, plain, cuts=()):
+        """Hugging Face's ids for the case (the reference's when it has plain spans or cuts, which Hugging Face does not
+        model), the reference checked against them."""
+        ref = self.tk.encode(text, parse_special=special, plain=plain, cuts=cuts)
+        if plain or cuts:
             return ref
         self.cases += 1
         self.hf.encode_special_tokens = not special
@@ -134,13 +137,15 @@ def main():
     with tempfile.TemporaryDirectory() as d:
         g = pathlib.Path(d) / "golden.bin"
         with open(g, "wb") as f:
-            for name, text, special, plain in cases:
-                ids = hf.ids(name, text, special, plain) if hf else tk.encode(text, parse_special=special, plain=plain)
+            for name, text, special, plain, cuts in cases:
+                ids = hf.ids(name, text, special, plain, cuts) if hf else \
+                    tk.encode(text, parse_special=special, plain=plain, cuts=cuts)
                 raw = text.encode("utf-8")
                 spans = ",".join("%d:%d" % (len(text[:a].encode()), len(text[:b].encode())) for a, b in plain)
                 f.write(("CASE %s %d %d %d %d\n" % ("_".join(name.split()), int(special), len(raw), len(ids), len(plain))).encode())
                 f.write(raw + b"\n")
                 f.write((spans + "\n").encode())
+                f.write((",".join(str(len(text[:c].encode())) for c in cuts) + "\n").encode())
                 f.write((",".join(map(str, ids)) + "\n").encode())
         r = subprocess.run([a.exe, str(a.tdir), str(g)])
     print("%d cases" % len(cases))

@@ -1,8 +1,8 @@
 // tests/models/qwen4exp/kernels/qsa_seg_parity.cpp - the segment variants of the QSA decode chain (qsa_seg.hpp) against the
 // single-sequence kernels run per slot, bitwise: K/V post + indexer appends, query post, block scores, top-k, chunk
 // attention + merge (+ gate and q8_1 rows), and the commit (tail restore + appends), for S in {1,2,5,8} segments of
-// mixed row counts at different positions, segment order shuffled against slot order; INT8 and FP16 pools; then a
-// microbench line per kernel (one segment call vs one call per segment).
+// mixed row counts at different positions (slots with rotary offsets), segment order shuffled against slot order;
+// INT8 and FP16 pools; then a microbench line per kernel (one segment call vs one call per segment).
 //   qsa_seg_parity [iters]
 #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -124,7 +124,7 @@ k::KvHostPools host_of(const Slot& x) {
 k::QsaSegSlot seg_slot(const Slot& x) {
     k::QsaSegSlot t;
     t.k_pool = x.kp; t.v_pool = x.vp; t.k_q = x.kq; t.v_q = x.vq; t.k_scale = x.ks; t.v_scale = x.vs;
-    t.page_table = x.table; t.host = host_of(x); t.tail = x.tail; t.dead = x.dead; t.pooled = x.pooled;
+    t.page_table = x.table; t.host = host_of(x); t.tail = x.tail; t.dead = x.dead; t.pooled = x.pooled; t.pooled_stride = (int32_t) ID;
     t.tail_snap = x.snap; t.block_pos = x.bpos; t.max_cells = MAX_CELLS;
     return t;
 }
@@ -209,11 +209,12 @@ int main(int argc, char** argv) {
             const int keep = commit_keep ? (int) (rng() % (w.len[j] + 1)) : w.len[j];
             for (int t = 0; t < w.len[j]; ++t) {
                 const int r = w.first[j] + t, p = pos0[w.slot[j]] + t;
+                const int rp = p + (w.slot[j] % 3) * 19;   // the slots' rotary offsets (an image prompt's): 0, 19, 38
                 rows[r] = {w.slot[j], w.first[j], w.len[j], 0};
                 k::qsa_step_fill(hs.data() + r * k::kStepCount, p, S_);
-                for (int h = 0; h < NH; ++h) hq[r * NH + h] = p;
-                for (int h = 0; h < NKV; ++h) hk[r * NKV + h] = p;
-                for (int h = 0; h < IQ; ++h) hi[r * IQ + h] = p;
+                for (int h = 0; h < NH; ++h) hq[r * NH + h] = rp;
+                for (int h = 0; h < NKV; ++h) hk[r * NKV + h] = rp;
+                for (int h = 0; h < IQ; ++h) hi[r * IQ + h] = rp;
                 hc[w.slot[j] * CB + t] = t < keep ? p : -1;
             }
         }
@@ -249,14 +250,14 @@ int main(int argc, char** argv) {
         if (!int8) return;
         k::QsaDecKvPost a = kv_args(O[0], true, w.first[j]);
         a.k_q = x.kq; a.v_q = x.vq; a.k_scale = x.ks; a.v_scale = x.vs; a.page_table = x.table; a.host = host_of(x);
-        a.tail = x.tail; a.dead = x.dead; a.pooled = x.pooled; a.block_pos = x.bpos; a.tail_snap = x.snap;
+        a.tail = x.tail; a.dead = x.dead; a.pooled = x.pooled; a.pooled_stride = (int) ID; a.block_pos = x.bpos; a.tail_snap = x.snap;
         k::qsa_dec_kv_post(a, w.len[j], S_, sc, cs);
     };
     auto solo_rest = [&](const Window& w, int j, int l, bool int8) {
         Slot& x = A[l][w.slot[j]];
         const int f = w.first[j], n = w.len[j];
         k::qsa_dec_q_post(q_args(O[0], f), n, S_, sc, cs);
-        k::qsa_block_scores(x.pooled, x.dead, O[0].qidx + (size_t) f * IQ * ID, steps + f * k::kStepCount, n, MAXB, S_,
+        k::qsa_block_scores(x.pooled, (int64_t) ID, x.dead, O[0].qidx + (size_t) f * IQ * ID, steps + f * k::kStepCount, n, MAXB, S_,
                             O[0].scores + (size_t) f * MAXB, cs);
         k::qsa_block_topk(O[0].scores + (size_t) f * MAXB, steps + f * k::kStepCount, n, MAXB, cap, S_,
                           O[0].ids + (size_t) f * cap, cs);
@@ -286,9 +287,10 @@ int main(int argc, char** argv) {
             Slot& x = A[l][w.slot[j]];
             k::QsaCommitLayers qa;
             qa.pos = cpos + w.slot[j] * CB; qa.epsilon = 1e-6f; qa.n_tok = w.len[j]; qa.n_layers = 1;
+            qa.rope_pos = pos_k + (size_t) w.first[j] * NKV; qa.rope_stride = NKV;
             k::QsaCommitLayer& q = qa.layer[0];
             q.raw = raw + (size_t) w.first[j] * ID; q.tail_snap = x.snap; q.gamma = iknorm; q.tail = x.tail;
-            q.dead = x.dead; q.pooled = x.pooled; q.block_pos = x.bpos; q.max_cells = MAX_CELLS;
+            q.dead = x.dead; q.pooled = x.pooled; q.block_pos = x.bpos; q.max_cells = MAX_CELLS; q.pooled_stride = (int) ID;
             k::native_qsa_indexer_commit_layers(qa, S_, sc, cs);
         }
     };
@@ -296,6 +298,7 @@ int main(int argc, char** argv) {
         k::QsaSegCommit c;
         for (int l = 0; l < NL; ++l) { c.layer[l].slots = d_slots[l]; c.layer[l].raw = raw; c.layer[l].gamma = iknorm; }
         c.segs = d_segs; c.pos = cpos; c.pos_stride = CB; c.epsilon = 1e-6f; c.n_layers = NL; c.n_seg = std::min(w.R, NSLOT);
+        c.rope_pos = pos_k; c.rope_stride = NKV;
         k::native_qsa_indexer_commit_seg(c, S_, sc, cs);
     };
     auto cmp = [&](const char* what, size_t d, size_t& tot) {
@@ -419,7 +422,7 @@ int main(int argc, char** argv) {
         const double kv_g = time([&] { seg_kv(w, 0, true); });
         const double sc_s = time([&] {
             for (int j = 0; j < nseg; ++j)
-                k::qsa_block_scores(A[0][j].pooled, A[0][j].dead, O[0].qidx + (size_t) w.first[j] * IQ * ID,
+                k::qsa_block_scores(A[0][j].pooled, (int64_t) ID, A[0][j].dead, O[0].qidx + (size_t) w.first[j] * IQ * ID,
                                     steps + w.first[j] * k::kStepCount, w.len[j], MAXB, S_, O[0].scores + (size_t) w.first[j] * MAXB, cs);
         });
         const double sc_g = time([&] { k::qsa_block_scores_seg(t, O[1].qidx, steps, w.R, MAXB, S_, O[1].scores, cs); });

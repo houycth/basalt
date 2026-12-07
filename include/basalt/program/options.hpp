@@ -113,10 +113,9 @@ struct CommonOptions {
     bool gpu_plan = false;
     std::string arch;                  ///< the --model file's architecture
     std::string ppl_base, ppl_out;     ///< --ppl-base, --ppl-out
-    std::string model_name;            ///< the adapter's community-row name, for --gpu-plan
+    std::string model_name;            ///< the pack's community-row name from the model registry (empty when unknown), for --gpu-plan
     std::string quality_flags;         ///< the flags the quality gate starts this model with, for --gpu-plan
-    std::string community_quant;       ///< the adapter's quant label for community rows when the pack name has none
-    std::string community_kv;          ///< the adapter's KV format for community rows, for --gpu-plan
+    std::string community_kv;          ///< the model registry's KV format for community rows, for --gpu-plan
     int quality_window = 1;            ///< the widest window the gate scores on this model (0: as the request asks)
     int plan_spec = 0;                 ///< the verify window this start would run, for --gpu-plan (0: plain decode)
     /// Speculative decoding with a verify window of this many tokens (the last accepted token and spec-1 drafts);
@@ -128,6 +127,10 @@ struct CommonOptions {
     /// of the drafter's drafts, where the draft policy expects it to pay (basalt/spec/draft_policy.hpp).  Read by the models
     /// that take --suffix-draft; 0 = the drafter only.
     int suffix_draft = 3;
+    /// --reproducible: the decisions that otherwise follow measured times (the draft policy's window costs, the batch
+    /// rounds' arms, the adaptive tier's steps, the prompt split's cut, the link speed the expert split plans with) use
+    /// fixed costs, so greedy requests replayed one at a time repeat their text and expert placement.  For benchmarks.
+    bool reproducible = false;
     std::string spec_oracle;
     int draft_experts = 32;            ///< --draft-experts N: the drafter's routed experts each stage keeps (0: all)
     int drafter_device = -1;           ///< --diag-drafter-gpu N: the CUDA device it runs on (-1: the main card)
@@ -173,6 +176,11 @@ struct CommonOptions {
     /// read back when a prompt starts with it, after a restart too (conversation_store.hpp)
     std::string conversation_cache_dir;
     int64_t conversation_cache_disk_mib = 0;   ///< byte budget of the disk tier, least recently used first; above 0 turns it on
+    /// --serve: which parked conversation leaves the RAM cache first when it is under pressure: Lru (the default,
+    /// the oldest) or Value (the one expected to save the least prefill per MiB of RAM it keeps, weighted by how
+    /// often it was reused and how long it has sat idle since)
+    enum class ConversationEviction { Lru, Value };
+    ConversationEviction conversation_cache_eviction = ConversationEviction::Lru;
     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
     /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never)
     int64_t prompt_cache_root = 2048;
@@ -183,6 +191,9 @@ struct CommonOptions {
     /// The token of the role that opens the model's reply after turn_token (the template's TokenNames::reply_role; -1:
     /// none): a boundary that opens the reply is the new turn's header, never the chain's root.
     int64_t reply_role_token = -1;
+    /// The token of the role that opens a system turn after turn_token (TokenNames::system_role; -1: none): the chain's
+    /// root goes past a run of leading system turns, to the end of the last.
+    int64_t system_role_token = -1;
     /// --serve (opt-in): the role token of a short turn the server puts right before the new assistant turn (the
     /// "system" of a trailing reasoning-effort turn).  When the turn before the last <|im_start|> opens with it,
     /// the checkpoint goes in front of that turn instead, so it holds the conversation and not the effort text.
