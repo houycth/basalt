@@ -2667,6 +2667,11 @@ if(BUILD_TESTING)
   target_link_libraries(prefill_hc_up_mix_test PRIVATE model_qwen4exp_prefill model_qwen4exp_kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME prefill_hc_up_mix_test COMMAND prefill_hc_up_mix_test --no-bench)
   set_tests_properties(prefill_hc_up_mix_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # the A3B 2048/256 FP8 hyper-connection up product against a double reference over the same E4M3 codes
+  add_executable(prefill_f8_ada_test tests/models/qwen4exp/prefill/prefill_f8_ada_test.cpp)
+  target_link_libraries(prefill_f8_ada_test PRIVATE model_qwen4exp_prefill model_qwen4exp_kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME prefill_f8_ada_test COMMAND prefill_f8_ada_test)
+  set_tests_properties(prefill_f8_ada_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # the TMA dense W4A4 product against a double reference, rows bitwise at any chunk length; --bench for TFLOP/s
   add_executable(fp4_dense_tma_test tests/kernels/fp4_dense_tma_test.cpp)
   target_link_libraries(fp4_dense_tma_test PRIVATE prefill_fp4 kernels ${_gpu_runtime_target})

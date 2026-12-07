@@ -98,7 +98,7 @@ int main() {
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.f, 1.f);
     int bad = 0;
-    for (const auto& [rows, K] : {std::pair<int, int>{320, 2048}, {2048, 512}, {64, 4096}}) {
+    for (const auto& [rows, K] : {std::pair<int, int>{320, 2048}, {2048, 512}, {64, 4096}, {256, 8192}}) {
         std::vector<float> wf((size_t) rows * K);
         for (auto& v : wf) v = nd(rng);
         std::vector<uint8_t> wcodes;
