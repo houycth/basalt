@@ -4,6 +4,7 @@
 #include "context.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include <cuda_runtime.h>
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 
@@ -112,7 +113,7 @@ int weights(Context& context) {
     basalt::log::info("basalt generate", "%llu MiB of weights from %s laid out in %.1f s (%zu tensors "
                          "skipped: served from the source tensors)",
                  (unsigned long long) (pool_bytes >> 20), o.model.c_str(), load_s(), skip.size());
-    if (!hc8_names.empty()) {
+    if (!hc8_names.empty() || basalt::core::hc_fp8_loaded()) {
         // the matrices held only as 8-bit copies are registered from the model file's table
         for (const std::string& n : hc8_names) {
             const basalt::core::WeightRef* r0 = wt.find(n);
@@ -123,11 +124,34 @@ int weights(Context& context) {
             }
         }
         for (const auto& kv : wt.all())   // the injections stay bf16 in the arena, with copies beside them
-            if (kv.first.ends_with("_inject.weight") && kv.first.find(".hc_") != std::string::npos && kv.second.data &&
-                basalt::core::hc8_table_adopt(kv.first, (const uint16_t*) kv.second.data, (int) kv.second.ne1,
-                                              (int) kv.second.ne0, *context.reads) == nullptr) {
-                basalt::log::error("basalt generate", "hc8: no 8-bit copy of %s", kv.first.c_str());
-                return 1;
+            if (kv.first.ends_with("_inject.weight") && kv.first.find(".hc_") != std::string::npos && kv.second.data) {
+                const int rows = (int) kv.second.ne1, cols = (int) kv.second.ne0;
+                if (basalt::core::hc8_table_adopt(kv.first, (const uint16_t*) kv.second.data, rows, cols,
+                                                  *context.reads) != nullptr)
+                    continue;
+                // an hc_fp8 pack has no hc8 table for them (its FP8 down/up only): build the copy from the arena's
+                // BF16 rows once the plan's reads have landed them, since every read of an FP8 pack needs the
+                // injections' 8-bit form too
+                if (!basalt::core::hc_fp8_loaded()) {
+                    basalt::log::error("basalt generate", "hc8: no 8-bit copy of %s", kv.first.c_str());
+                    return 1;
+                }
+                const uint16_t* w = (const uint16_t*) kv.second.data;
+                const std::string name = kv.first;
+                int dev = 0;
+                cudaGetDevice(&dev);
+                context.reads->after_reads([w, rows, cols, name, dev](std::string& e) {
+                    int prev = 0;
+                    cudaGetDevice(&prev);
+                    const bool set = cudaSetDevice(dev) == cudaSuccess;
+                    if (set) basalt::kernels::hc8_prepare(w, rows, cols);
+                    const int8_t* q = nullptr;
+                    const uint16_t* s = nullptr;
+                    const bool ok = set && basalt::kernels::hc8_lookup(w, &q, &s, nullptr);
+                    if (set) (void) cudaSetDevice(prev);
+                    if (!ok) e = "hc8: no 8-bit copy of " + name;
+                    return ok;
+                });
             }
         basalt::log::info("basalt hc8", "%zu hyper-connection matrices held only as 8-bit copies (%.0f MiB of copies) "
                              "in %.1f s",
