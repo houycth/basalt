@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstdint>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -1129,13 +1130,22 @@ int main(int argc, char** argv) {
             cudaFree(dkv);
         }
         // Below 9.0 (the Ada port) the same kernel gives other bits: those of the kernel before its next-chunk fetch on a
-        // 4090, which the fetch leaves as they are
+        // 4090, which the fetch leaves as they are.  std::normal_distribution's draws are the standard library's own, so
+        // the inputs differ between libraries; the Ada sets here are the MSVC draws of this port (the libstdc++ Ada
+        // values are the same kernel's on a Linux 4090, to be filled when such a run is recorded).
         int dev = 0, major = 0;
         ck(cudaGetDevice(&dev), "device");
         ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "compute capability");
-        const unsigned long long frozen_bw[4] = {0x430a8888287f57faull, 0xb6471ecdf9c79b73ull, 0x1c64ae81d108b6b5ull, 0x24e2ead0c780fabeull};
-        const unsigned long long frozen_ada[4] = {0xe623cf95c7cf1db6ull, 0x4ef92fd5e661f377ull, 0x975a047781ba58c2ull, 0x2c965200ddb0e159ull};
-        const unsigned long long* frozen = major >= 9 ? frozen_bw : frozen_ada;
+        const unsigned long long frozen_bw_gnu[4] = {0x430a8888287f57faull, 0xb6471ecdf9c79b73ull, 0x1c64ae81d108b6b5ull, 0x24e2ead0c780fabeull};
+        const unsigned long long frozen_bw_msvc[4] = {0x4a8675564e19f4f0ull, 0x8d652fcb367e3acdull, 0xac8c3ba3d0ba5e33ull, 0x1d2012ee1b903b97ull};
+        const unsigned long long frozen_ada_msvc[4] = {0xe623cf95c7cf1db6ull, 0x4ef92fd5e661f377ull, 0x975a047781ba58c2ull, 0x2c965200ddb0e159ull};
+        std::mt19937 dr(99);
+        std::normal_distribution<float> dn(0.f, 1.f);
+        const float first = dn(dr);
+        uint32_t first_bits = 0;
+        std::memcpy(&first_bits, &first, 4);
+        const bool msvc = first_bits == 0x3f6d9ae4u;
+        const unsigned long long* frozen = major >= 9 ? (msvc ? frozen_bw_msvc : frozen_bw_gnu) : frozen_ada_msvc;
         std::printf("decode hashes: %016llx %016llx %016llx %016llx (dev %016llx)\n", hash[0], hash[1], hash[2], hash[3], hash_dev);
         // the device-table indirect path is the same kernel on the same rows: hash[3]'s bits, on any card
         bool frozen_ok = hash_dev == hash[3];

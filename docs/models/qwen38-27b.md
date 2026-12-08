@@ -68,9 +68,9 @@ width from the pack; the GDN and attention kernels are shared with Flash-Next.
   ([precision](../precision/qwen38-27b.md#the-prompts-last-tokens)).
   The server counts N back from the prompt's end, so a turn that continues from a checkpoint reads at most its new tokens in windows.
   Picture rows stay in chunks.
-- **Slots:** served on one card or with a peer, up to 64 requests run at once with no setting: a slot's cells and recurrent state come
-  from the KV pool while it holds a conversation, beside one conversation of the whole context ([running](../running.md#concurrent-requests);
-  `--max-running` caps them). With `split` each slot holds the whole context's cells on every card: `--max-running N` sets the slots.
+- **Slots:** one request runs at a time unless `--max-running N` asks for up to 64; served on one card or with a peer, a slot's
+  cells and recurrent state come from the KV pool while it holds a conversation, beside one conversation of the whole context,
+  and the window scratch is sized for N slots ([running](../running.md#concurrent-requests)). With `split` each slot holds the whole context's cells on every card: `--max-running N` sets the slots.
 - **Cards:** one card by default; a second Blackwell card is `gpu-mode peer` (it reads long prompts) or `split` (it holds the
   later layers). `split` also runs on three to eight cards ([cards](#cards)).
 

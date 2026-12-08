@@ -41,7 +41,7 @@ void Runtime::shed_if_low() {
         size_t to_disk = 0;
         for (auto& sc : conversations->take_spilled())
             if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
-                disk.put(std::move(sc), kDiskQueueCap))
+                disk.put(std::move(sc), disk_queue_cap()))
                 ++to_disk;
         if (freed > 0)
             basalt::log::info("basalt serve", "RAM guard: %zu parked conversations (%zu MiB) leave RAM, %zu of them "
@@ -323,12 +323,13 @@ int Runtime::run_requests() {
     }
 }
 
-// Whether the disk tier needs no new copy of a conversation: it is short (below the disk's minimum, or below
-// --conversation-cache-min-tokens when that is higher), or a stored prefix of it reaches within
+// Whether the disk tier needs no new copy of a conversation: it is short (below the disk's minimum, which
+// --conversation-cache-disk-min-tokens sets, or below --conversation-cache-min-tokens when that is higher),
+// or a stored prefix of it reaches within
 // kDiskStaleTokens of the chain's deepest checkpoint (the point its next turn goes on from; a restore
 // from that copy reads the rest again).  Each turn of a growing conversation is not written again in full.
 bool Runtime::disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec) {
-    if ((int64_t) ids.size() < std::max<int64_t>(disk_min_tokens(), o.conversation_cache_min_tokens)) return true;
+    if ((int64_t) ids.size() < std::max<int64_t>(disk_min_floor(), o.conversation_cache_min_tokens)) return true;
     int64_t deepest = 0;
     for (const ConvCheckpoint& c : cks) deepest = std::max<int64_t>(deepest, (int64_t) c.ids.size());
     if (deepest <= 0) deepest = (int64_t) ids.size();

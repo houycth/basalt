@@ -218,6 +218,12 @@ __device__ __forceinline__ void cta_mbarrier_arrive_expect_tx(std::uint64_t* bar
                  : "memory");
 }
 
+// A consumer's generic-proxy reads of a stage, ordered before the producer's async-proxy refill of it: the empty arrive
+// alone orders them only against generic writes, so a late shared read could see the next tile.
+__device__ __forceinline__ void cta_fence_reads_before_refill() {
+    asm volatile("fence.proxy.async.shared::cta;" : : : "memory");
+}
+
 __device__ __forceinline__ void cta_mbarrier_fence_init() {
     asm volatile("fence.mbarrier_init.release.cluster;" : : : "memory");
 }
@@ -232,6 +238,12 @@ __device__ __forceinline__ void tma_load_2d(void* destination, const CUtensorMap
                  : "memory");
 }
 #endif   // !__CUDA_ARCH__ || __CUDA_ARCH__ >= 900
+
+// Below 9.0 the fence has no effect, and the opcode is not encodable there: the TMA kernel that calls it is never launched
+// on such a card (the Ada path runs instead), but its template still compiles.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+__device__ __forceinline__ void cta_fence_reads_before_refill() {}
+#endif
 
 // ---- reductions ---------------------------------------------------------------------------------------------------
 
