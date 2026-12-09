@@ -82,7 +82,7 @@ public:
     }
 
     // <ctrl100> ends a turn and <eos> the text; no single token opens a turn (a role word and <ctrl0> do).
-    model::TokenNames token_names() const override { return {{"<ctrl100>", "<eos>"}, "", "", "", ""}; }
+    model::TokenNames token_names() const override { return {{"<ctrl100>", "<eos>"}, "", "", "", "", ""}; }
 };
 
 }  // namespace

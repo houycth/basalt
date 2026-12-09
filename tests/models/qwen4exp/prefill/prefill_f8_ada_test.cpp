@@ -194,9 +194,6 @@ int main() {
                     z[(size_t) c * N + i] = v * rs[c] * (double) wn[c * N + i];
                 }
             }
-            double amax = 0.0;
-            for (double v : z) amax = std::fmax(amax, std::fabs(v));
-            const double scale = amax > 0 ? amax / 448.0 : 0.0;
             for (int j = 0; j < HC; ++j) {
                 double d = 0.0;
                 for (int i = 0; i < D; ++i) d += z[i] * f32(winj[(size_t) j * D + i]);

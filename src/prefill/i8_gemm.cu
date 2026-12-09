@@ -403,7 +403,7 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
 constexpr int kAdaStages = 2;
 template <class C>
 constexpr int ada_smem() { return kAdaStages * (C::BT + C::BR) * BK; }
-__device__ __forceinline__ void cp_async16(void* dst, const void* src, int bytes) {
+[[maybe_unused]] __device__ __forceinline__ void cp_async16(void* dst, const void* src, int bytes) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(su(dst)), "l"(src), "r"(bytes) : "memory");
 }
 template <class C>

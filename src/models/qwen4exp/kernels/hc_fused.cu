@@ -261,7 +261,7 @@ __device__ __forceinline__ void tma_4d(void* dst, const CUtensorMap* map, int x,
                               ::"r"(smem_u32(dst)), "l"(reinterpret_cast<uint64_t>(map)), "r"(x), "r"(y), "r"(z), "r"(w), "r"(smem_u32(bar))
                               : "memory"));
 }
-__device__ __forceinline__ void fence_proxy_async() { HC_SM90_ONLY(asm volatile("fence.proxy.async;" ::: "memory")); }
+[[maybe_unused]] __device__ __forceinline__ void fence_proxy_async() { HC_SM90_ONLY(asm volatile("fence.proxy.async;" ::: "memory")); }
 __device__ __forceinline__ void prefetch_l2(const void* p, size_t bytes) {   // 16-byte aligned, multiple of 16
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
     const char* c = (const char*) p;
