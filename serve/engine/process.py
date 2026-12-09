@@ -853,7 +853,7 @@ class ProcessEngine:
 
     def self_sleeps(self) -> bool:
         """Whether the engine moves its own GPU state to host memory on SLEEP (INFO sleep=engine)."""
-        return (self.info or {}).get("sleep") == "engine"
+        return (getattr(self, "info", None) or {}).get("sleep") == "engine"
 
     def can_sleep(self) -> bool:
         return suspend.available() or self.self_sleeps()
@@ -874,7 +874,7 @@ class ProcessEngine:
         why the rest would not fit in RAM (None: it fits). Caller holds the service FIFO and the control lines.
         ValueError: not asleep (the engine is as it was)."""
         with self.sleep_lock:
-            if not suspend.available():              # the engine moves its own state: the RAM is asked first
+            if not suspend.available() and self.self_sleeps():   # the engine moves its own state: the RAM is asked first
                 why = ram_check() if ram_check is not None else None
                 if why is not None:
                     raise ValueError(why)
@@ -908,7 +908,7 @@ class ProcessEngine:
             if why is not None:
                 raise WakeBlocked(why)
             t = time.time()
-            if not suspend.available():              # the engine puts its own state back
+            if not suspend.available() and self.self_sleeps():   # the engine puts its own state back
                 try:
                     out = self._vram_command("WAKE", timeout)
                 except ValueError as e:              # a card has no room: the state stays in host memory
