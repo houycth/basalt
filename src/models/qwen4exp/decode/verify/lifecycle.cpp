@@ -74,9 +74,12 @@ Verifier::~Verifier() {
         if (kv.second) cudaGraphExecDestroy(kv.second);
     for (auto& kv : commit_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
+    for (auto& kv : commit_gm_)
+        if (kv.second) cudaGraphExecDestroy(kv.second);
     if (arena_b_) cudaFree(arena_b_);
     if (logit_bias_device_) cudaFree(logit_bias_device_);
     if (row_bias_device_) cudaFree(row_bias_device_);
+    if (row_mask_device_) cudaFree(row_mask_device_);
     if (lp_buf_) cudaFree(lp_buf_);
     if (h_commitb_) cudaFreeHost(h_commitb_);
     if (h_segb_) cudaFreeHost(h_segb_);
@@ -122,6 +125,27 @@ Verifier::~Verifier() {
                      h_flagA_, h_plan_, h_flagB_, h_q_, h_qp_, h_top_, h_head_from_, h_plan_err_, h_pprev_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
+}
+
+void Verifier::give_back() {
+    const OnDevice on_device(device_);
+    if (cs_) cudaStreamSynchronize(cs_);
+    if (cm_) cudaStreamSynchronize(cm_);
+    for (auto& e : exec_)
+        if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    for (auto& e : exec_nr_)
+        if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    for (auto& e : commit_exec_)
+        if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    for (auto& kv : exec_bm_)
+        if (kv.second) cudaGraphExecDestroy(kv.second);
+    for (auto& kv : commit_bm_)
+        if (kv.second) cudaGraphExecDestroy(kv.second);
+    exec_bm_.clear();
+    commit_bm_.clear();
+    bm_used_.clear();
+    if (arena_b_) { cudaFree(arena_b_); arena_b_ = nullptr; }
+    if (arena_) { cudaFree(arena_); arena_ = nullptr; }
 }
 
 void Verifier::size_window(int64_t n_vocab, const ModelGeometry& g, const SessionState& ss, int max_t) {
@@ -202,8 +226,7 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, const SessionSta
     return b.used;
 }
 
-// a window's rows, at most as many as fit their entries in the device plan
-static int plan_rows(const ModelGeometry& g, const SessionState& ss, int max_t) {
+int Verifier::plan_rows(const ModelGeometry& g, const SessionState& ss, int max_t) {
     if (!g.dense() && ss.k > 0 && (int64_t) max_t * ss.k > basalt::kernels::kResidentPlanEntries)
         return std::max(2, basalt::kernels::kResidentPlanEntries / (int) ss.k);
     return max_t;
@@ -220,6 +243,17 @@ uint64_t Verifier::arena_bytes(const WeightTable& wt, const ModelGeometry& g, co
     return v.carve(nullptr, g, ss, max_t);
 }
 
+void Verifier::prepare_device() {
+    basalt::kernels::fused_gr_check();   // once per card: which bitwise-equal hyper-connection read runs there
+    basalt::kernels::hc_fused_init();
+    basalt::kernels::wait_abort_init();
+    const int mid_ada = exp_flag("mid_ada", 1);   // 0 the separate kernels, 2 the mid chain with z on dense_tc
+    basalt::kernels::mid_chain_ada_enable(mid_ada == 1 || mid_ada == 2, mid_ada == 2);
+    basalt::kernels::mid_chain_init();
+    basalt::kernels::hc_read_ada_enable(exp_flag("hc_ada", 1) != 0);   // 0 hc8_gr's three kernels on 8.9
+    basalt::kernels::hc_read_ada_init();
+}
+
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
                     const NativeHead* head, int max_t, std::string& err) {
     g_diag_verifier.store(this);
@@ -230,15 +264,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     release_gpu_fn().store(&release_live_verifiers);
     cudaGetDevice(&device_);   // a layer split's stage on another GPU: its streams, graphs and buffers live there
-    basalt::kernels::fused_gr_check();   // once per card: which bitwise-equal hyper-connection read runs there
-    basalt::kernels::hc_fused_init();
-    basalt::kernels::wait_abort_init();
-    const int mid_ada = exp_flag("mid_ada", 1);   // 0 the separate kernels, 2 the mid chain with z on dense_tc
-    basalt::kernels::mid_chain_ada_enable(mid_ada == 1 || mid_ada == 2, mid_ada == 2);
-    basalt::kernels::mid_chain_init();
-    basalt::kernels::hc_read_ada_enable(exp_flag("hc_ada", 1) != 0);   // 0 hc8_gr's three kernels on 8.9
-    basalt::kernels::hc_read_ada_init();
+    cudaGetDevice(&device_);   // a layer split's stage on another GPU: its streams, graphs and buffers live there
     solo_stage_ = exp_flag("solo_stage", 0) != 0;   // 1: solo windows send a share of the CPU misses over PCIe too
+    prepare_device();
     // dm_route_ada=0: the route's one kernel on 8.9
     basalt::kernels::dec_moe_route_ada_enable(exp_flag("dm_route_ada", 1) != 0, solo_stage_);
     wt_ = &wt;

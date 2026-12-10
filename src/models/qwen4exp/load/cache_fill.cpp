@@ -1,4 +1,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vmm.hpp"
+#include "basalt/program/image_loan.hpp"
+#include "models/qwen4exp/cli/kv_batch.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 
@@ -161,7 +164,7 @@ int cache_fill(Context& context) {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         // the drafter and the head are already allocated by now (they load above, before this), so what is left
         // to hold back is the windows - and `free_b` has already lost the drafter.
-        const int64_t room = stage_room(st.dev, true, 0);
+        int64_t room = stage_room(st.dev, true, 0);
         const basalt::core::OnDevice on(st.dev);
         {
             size_t fb = 0, tb = 0;
@@ -169,13 +172,41 @@ int cache_fill(Context& context) {
             basalt::log::info("basalt generate", "layer split, CUDA%d: %.2f GiB free of %.2f, room for experts %.2f GiB",
                          st.dev, (double) fb / 1073741824.0, (double) tb / 1073741824.0, (double) room / 1073741824.0);
         }
-        std::vector<int64_t> sized;
-        int64_t used = 0;
-        for (const auto& pr : st.profile) {
-            const int64_t b = ((int64_t) lay.blob_bytes(pr.first) + 255) / 256 * 256;
-            if (used + b > room) break;
-            used += b;
-            sized.push_back((int64_t) lay.blob_bytes(pr.first));
+        auto sized_in = [&](int64_t r) {
+            std::vector<int64_t> out;
+            int64_t used = 0;
+            for (const auto& pr : st.profile) {
+                const int64_t b = ((int64_t) lay.blob_bytes(pr.first) + 255) / 256 * 256;
+                if (used + b > r) break;
+                used += b;
+                out.push_back((int64_t) lay.blob_bytes(pr.first));
+            }
+            return out;
+        };
+        std::vector<int64_t> sized = sized_in(room);
+        // chain B needs every expert of this stage's layers to have a slot; without them it goes off and its reserve goes back
+        if (*context.pipe_batch_want && sized.size() < (size_t) (st.le - st.lb) * (size_t) g.n_expert) {
+            chain_b_off(context, st.dev);
+            room = stage_room(st.dev, true, 0);
+            sized = sized_in(room);
+        }
+        // as CUDA0 (cache_size.cpp): the elastic KV's tail of this stage's sessions (--vram-elastic stays off under a split)
+        const int64_t kv_floor = *context.kv_floor;
+        if (kv_floor > 0) {
+            int64_t tail = 0;
+            auto add = [&](const basalt::core::SessionState& s) {
+                tail += basalt::core::session_kv_bytes_for(s, s.max_cells) - basalt::core::session_kv_bytes_for(s, kv_floor);
+            };
+            add(st.ss);
+            const size_t bk = (size_t) (&stp - stages.data()) + 1;   // bslot_ss[0] is CUDA0's slots
+            if (bk < context.bslot_ss->size())
+                for (const auto& u : (*context.bslot_ss)[bk]) add(*u);
+            // as CUDA0's tail (cache_size.cpp): the reserve and the window graphs' headroom come out of it, and the request
+            // is rounded up to a granule
+            const bool windows = !context.bslot_ss->empty() && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
+            st.cache.set_elastic_tail(basalt::program::kv_tail_bytes(
+                std::max<int64_t>(0, tail), (int64_t) o.vram_reserve_mib << 20, windows ? (int64_t) serve::kGraphHeadroom : 0,
+                (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1)));
         }
         if (sized.empty() ||
             !st.cache.open_sized(sized, g.n_layers, g.n_expert, err)) {

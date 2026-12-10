@@ -1,4 +1,4 @@
-# QFN (Qwen3.8-Flash-Next) targets. Per-file flags (--use_fast_math) are set in CMakeLists.txt by source path.
+# Qwen4 (Qwen3.8 Flash-Next and Qwen4-35B-A3B) targets. Per-file flags (--use_fast_math) are set in CMakeLists.txt by source path.
 
 # The model's CUDA kernels: GDN, gated residual, QSA, heads, router, shared expert, verify, KV, control vectors.
 add_library(model_qwen4exp_kernels STATIC
@@ -53,6 +53,7 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/dense_tc.cu
   src/models/qwen4exp/kernels/dense_w8a8.cu
   src/models/qwen4exp/kernels/dense_sk.cu
+  src/models/qwen4exp/kernels/dense_sk_q8.cu
   src/models/qwen4exp/kernels/mid_chain.cu
   src/models/qwen4exp/kernels/mid_chain_ada.cu
   src/models/qwen4exp/kernels/mid_chain_a3b.cu
@@ -63,6 +64,7 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/hc8_gr_unclustered.cu
   src/models/qwen4exp/kernels/hc_read_ada.cu
   src/models/qwen4exp/kernels/hc_fused_ada.cu
+  src/models/qwen4exp/kernels/dmtp_ops.cu
 )
 # the v3 prompt attention builds in its own small static library for the arch-specific target, so its NVFP4 codes
 # convert with cvt.rn.f16x2.e2m1x2 (the pattern of the kernels_tile arch-specific target); model_qwen4exp_kernels
@@ -103,7 +105,6 @@ add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp sr
   src/models/qwen4exp/decode/verify/hc8.cpp
   src/models/qwen4exp/decode/verify/head_split.cpp
   src/models/qwen4exp/decode/verify/lifecycle.cpp
-  src/models/qwen4exp/decode/verify/pipeline.cpp
   src/models/qwen4exp/decode/verify/profile.cpp
   src/models/qwen4exp/decode/verify/projection.cpp
   src/models/qwen4exp/decode/verify/record.cpp
@@ -125,6 +126,7 @@ add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp sr
   src/models/qwen4exp/decode/mtp/conditional.cpp
   src/models/qwen4exp/decode/mtp/prefill.cpp
   src/models/qwen4exp/decode/dflash2.cpp
+  src/models/qwen4exp/decode/dmtp.cpp
   src/models/qwen4exp/decode/mtp/context.cpp
   src/models/qwen4exp/decode/mtp/draft.cpp
   src/models/qwen4exp/decode/mtp/stores.cpp
@@ -158,10 +160,11 @@ add_library(model_qwen4exp_prefill STATIC src/models/qwen4exp/prefill/gemm.cu sr
   src/models/qwen4exp/prefill/expert_fused.cpp
   src/models/qwen4exp/prefill/expert_mmq.cpp
   src/models/qwen4exp/prefill/expert_fp4.cpp
+  src/models/qwen4exp/prefill/expert_mx8.cpp
   src/models/qwen4exp/prefill/expert_fp16.cpp
   src/models/qwen4exp/prefill/peer_experts.cpp
   src/models/qwen4exp/prefill/expert_stream.cpp
   src/models/qwen4exp/prefill/combine.cpp
   src/models/qwen4exp/prefill/handoff.cpp)
 target_include_directories(model_qwen4exp_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
-target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_engine ${_gpu_blas_target} CUDA::cublasLt ${_gpu_runtime_target})
+target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_engine prefill_mxfp8 ${_gpu_blas_target} CUDA::cublasLt ${_gpu_runtime_target})

@@ -204,12 +204,16 @@ public:
     }
 
     // a draw of one row again, with the tokens the mask bans
-    model::Result resample_row(int row, const float* bias, int32_t& token) override {
+    model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override {
         std::string err;
         if (row < 0 || row >= last_rows_) return {model::Status::Error, "ergo: the row is not in the last window"};
-        if (!device_bias(d_mask_, bias, err)) return {model::Status::Error, "ergo: " + err};
+        if (bias != nullptr && !device_bias(d_mask_, bias, err)) return {model::Status::Error, "ergo: " + err};
+        if (allow_mask != nullptr && !device_allow(d_allow_, allow_mask, err))
+            return {model::Status::Error, "ergo: " + err};
         bk::SamplerParams sp = sampling_;
-        sp.logit_bias = d_mask_;
+        sp.logit_bias = bias != nullptr ? d_mask_ : (bias_on_ ? d_bias_ : nullptr);
+        sp.allow_mask = allow_mask != nullptr ? d_allow_ : nullptr;
+        sp.n_drawn = 0;   // the row is drawn again under the mask, whatever its draft was
         sp.counter += (uint64_t) row;
         int32_t* again = pick_ + kPickSlots - 1;
         bk::sample_tokens(logits_ + (size_t) row * g_.n_vocab, 1, g_.n_vocab, history_len_ > 0 ? d_hist_ + (size_t) row * history_len_ : nullptr,
@@ -765,6 +769,18 @@ private:
         return true;
     }
 
+    bool device_allow(uint32_t*& dev, const uint32_t* host, std::string& err) {
+        const size_t words = ((size_t) g_.n_vocab + 31) / 32;
+        const size_t bytes = words * sizeof(uint32_t);
+        bool ok = true;
+        if (dev == nullptr) dev = (uint32_t*) take(bytes, ok);
+        if (!ok || cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+            err = "the allow-mask upload failed";
+            return false;
+        }
+        return true;
+    }
+
     // The picks of the last `rows` rows of logits (row t of the window is draw counter + t0 + t).
     bool pick(const model::DecodeRequest& r, int t0, int rows, std::string& err) {
         bk::SamplerParams sp;
@@ -854,6 +870,7 @@ private:
     bool window_ = false;                        // the rows running are a decode window's, not a prompt chunk's
 
     float *d_bias_ = nullptr, *d_mask_ = nullptr;
+    uint32_t* d_allow_ = nullptr;
     int32_t* d_hist_ = nullptr;
     size_t d_hist_len_ = 0;
     bool bias_on_ = false;
