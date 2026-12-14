@@ -34,27 +34,31 @@ int main() {
 
     const DoctorCard b5090{0, "RTX 5090", 12, 0}, b4090{1, "RTX 4090", 8, 9}, spark{0, "GB10", 12, 1};
     {
-        const Finding f = check_gpus({b5090, b4090}, true, 120);
+        const Finding f = check_gpus({b5090, b4090}, true, 120, "120,89");
         check(!f.problem && has(f.text, "GPU 0 RTX 5090 (12.0)") && has(f.text, "GPU 1 RTX 4090 (8.9)"),
               "a 12.0 card among others: passes, every card listed");
     }
     {
-        const Finding f = check_gpus({b4090}, true, 120);
+        const Finding f = check_gpus({b4090}, true, 120, "120");
         check(f.problem && has(f.text, "compute capability 12.0") && has(f.text, "found GPU 1 RTX 4090 (8.9)"),
-              "an Ada card alone: a problem naming what was found");
+              "a 12.0-only build refuses an Ada card, naming what was found");
+        const Finding ada = check_gpus({b4090}, true, 120, "120,89");
+        check(!ada.problem && has(ada.text, "GPU 1 RTX 4090 (8.9)"), "a 120;89 build takes an Ada card alone");
+        const Finding ampere = check_gpus({DoctorCard{0, "RTX 3090", 8, 6}}, true, 120, "120,89,86");
+        check(!ampere.problem, "a 120;89;86 build takes an Ampere card");
     }
-    check(check_gpus({b5090}, true, 121).problem, "a 12.1 build refuses a 12.0 card");
-    check(!check_gpus({spark}, true, 121).problem, "a 12.1 build takes the GB10");
+    check(check_gpus({b5090}, true, 121, "121").problem, "a 12.1 build refuses a 12.0 card");
+    check(!check_gpus({spark}, true, 121, "121").problem, "a 12.1 build takes the GB10");
     {
-        const Finding f = check_gpus({}, true, 120);
+        const Finding f = check_gpus({}, true, 120, "120");
         check(f.problem && has(f.text, "no GPU is visible"), "no card visible: a problem");
     }
     {
-        const Finding f = check_gpus({}, false, 120);
+        const Finding f = check_gpus({}, false, 120, "120");
         check(f.problem && has(f.text, "NVML"), "cards not listable: a problem naming the management library");
     }
     {
-        const Finding f = check_gpus({DoctorCard{3, "", 0, 0}}, true, 120);
+        const Finding f = check_gpus({DoctorCard{3, "", 0, 0}}, true, 120, "120");
         check(f.problem && has(f.text, "compute capability unknown"), "a card of unknown capability is not taken");
     }
 

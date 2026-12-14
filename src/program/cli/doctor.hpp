@@ -27,7 +27,9 @@ struct DoctorCard {
     int cc_major = 0, cc_minor = 0;
     unsigned long long vram_mib = 0;   ///< 0 when unknown
 };
-Finding check_gpus(const std::vector<DoctorCard>& cards, bool known, int build_cc);
+/// `archs`: the comma-joined compute capabilities this build holds code for ("120,89"; CMake's list). Null: the
+/// build's own list (build_archs.hpp), so an Ada or Ampere build takes the card it was built for.
+Finding check_gpus(const std::vector<DoctorCard>& cards, bool known, int build_cc, const char* archs = nullptr);
 
 /// What the machine has, for the JSON report (`basalt doctor --json`). Memory is in MiB; 0 is unknown.
 struct MachineReport {

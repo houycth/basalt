@@ -2,6 +2,8 @@
 // test can give them any machine. What the machine is asked lives in doctor_run.cpp.
 #include "doctor.hpp"
 
+#include "basalt/build_archs.hpp"
+
 #include <cstdio>
 #include <string>
 
@@ -35,6 +37,26 @@ std::string quote(const std::string& in) {
 
 std::string number_or_null(unsigned long long v) { return v ? std::to_string(v) : "null"; }
 
+// "120,89" -> "12.0, 8.9"; an empty or unreadable list falls back to build_cc.
+std::string arch_list_text(const char* list, int build_cc) {
+    std::string out;
+    for (const char* s = list; s != nullptr && *s;) {
+        int v = 0;
+        bool digits = false;
+        for (; *s >= '0' && *s <= '9'; ++s) {
+            v = v * 10 + (*s - '0');
+            digits = true;
+        }
+        if (digits) {
+            if (!out.empty()) out += ", ";
+            out += cc_text(v / 10, v % 10);
+        }
+        while (*s && *s != ',') ++s;
+        if (*s == ',') ++s;
+    }
+    return out.empty() ? cc_text(build_cc / 10, build_cc % 10) : out;
+}
+
 }  // namespace
 
 Finding check_driver(int driver_cuda, const std::string& driver_name, int need_major) {
@@ -50,8 +72,9 @@ Finding check_driver(int driver_cuda, const std::string& driver_name, int need_m
     return {false, have};
 }
 
-Finding check_gpus(const std::vector<DoctorCard>& cards, bool known, int build_cc) {
-    const std::string need = cc_text(build_cc / 10, build_cc % 10);
+Finding check_gpus(const std::vector<DoctorCard>& cards, bool known, int build_cc, const char* archs) {
+    const char* list = archs != nullptr ? archs : basalt::build_archs();
+    const std::string need = arch_list_text(list, build_cc);
     if (!known)
         return {true, "the NVIDIA management library (NVML) did not load, so the GPUs cannot be listed: reinstall the "
                       "NVIDIA driver from " + std::string(kDriverUrl)};
@@ -59,19 +82,18 @@ Finding check_gpus(const std::vector<DoctorCard>& cards, bool known, int build_c
     bool usable = false;
     for (const DoctorCard& c : cards) {
         const bool cc_known = c.cc_major > 0;
-        if (cc_known && c.cc_major * 10 + c.cc_minor == build_cc) usable = true;
+        if (cc_known && basalt::arch_list_has(list, c.cc_major, c.cc_minor)) usable = true;
         if (!found.empty()) found += ", ";
         found += "GPU " + (c.number >= 0 ? std::to_string(c.number) : std::string("?")) + " " +
                  (c.name.empty() ? std::string("(unnamed)") : c.name) + " (" +
                  (cc_known ? cc_text(c.cc_major, c.cc_minor) : std::string("compute capability unknown")) + ")";
     }
     if (cards.empty())
-        return {true, "no GPU is visible (CUDA_VISIBLE_DEVICES may hide them): Basalt needs a Blackwell GPU of compute "
-                      "capability " + need};
+        return {true, "no GPU is visible (CUDA_VISIBLE_DEVICES may hide them): Basalt needs a GPU of compute capability " +
+                      need};
     if (!usable)
-        return {true, "no Blackwell GPU of compute capability " + need + " is visible (found " + found +
-                          "): this build runs on " + (build_cc == 121 ? "the integrated GPU of a DGX Spark or RTX Spark"
-                                                                       : "an RTX 50-series or RTX PRO Blackwell card")};
+        return {true, "no GPU of compute capability " + need + " is visible (found " + found +
+                          "): this build has kernels for " + need};
     return {false, found};
 }
 

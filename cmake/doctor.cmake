@@ -4,12 +4,13 @@ target_sources(basalt PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../src/program/cli/docto
                               ${CMAKE_CURRENT_LIST_DIR}/../src/program/cli/doctor_run.cpp
                               ${CMAKE_CURRENT_LIST_DIR}/../src/program/cli/config_check.cpp)
 target_link_libraries(basalt PRIVATE cublas_library)
+target_include_directories(basalt PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../include)
 
 if(BUILD_TESTING)
   # the judgements over a made-up machine: driver versions, card tables
   add_executable(doctor_test ${CMAKE_CURRENT_LIST_DIR}/../tests/program/doctor_test.cpp
                              ${CMAKE_CURRENT_LIST_DIR}/../src/program/cli/doctor.cpp)
-  target_include_directories(doctor_test PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../src/program/cli)
+  target_include_directories(doctor_test PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../src/program/cli ${CMAKE_CURRENT_LIST_DIR}/../include)
   target_link_libraries(doctor_test PRIVATE warnings)
   basalt_cpu_test(NAME doctor_test COMMAND doctor_test)
   # The program itself on a path that names no file: it starts whatever the machine has (no cuBLAS, no driver), and its
