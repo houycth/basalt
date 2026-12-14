@@ -263,8 +263,6 @@ public:
         return {};
     }
 
-    int64_t kv_bytes() const override { return (int64_t) ergo::kv_bytes(g_, m_.context()); }
-
     std::string info_words() const override {
         return "chunk_rows=" + std::to_string(rows_) + (store_ ? " ram_experts=" + std::to_string(store_->ram_places()) : std::string());
     }

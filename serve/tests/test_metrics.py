@@ -76,7 +76,8 @@ class Http(unittest.TestCase):
         code, m = self.call("/metrics")
         self.assertEqual(code, 200)
         self.assertEqual(set(m), {"engine", "live", "requests", "best", "totals", "conversation", "experts_map", "hardware", "hardware_static",
-                                 "history", "gaps", "models", "swap"})
+                                 "history", "gaps", "models", "swap", "started"})
+        self.assertEqual(m["started"], int(self.svc.started_at))
         self.assertEqual(m["best"], {})
         self.assertEqual((m["engine"]["model"], m["engine"]["max_context"]), (self.svc.model, 16384))
         self.assertEqual((m["engine"]["version"], m["engine"]["kv"], m["engine"]["expert_slots"]), ("1.2.3", "fp8", 100))
@@ -105,7 +106,7 @@ class Http(unittest.TestCase):
         self.engine.info = {"gpu_weight_bytes": 19756849562, "host_weight_bytes": 0, "host_embedding_bytes": 2576980378, "host_vision_bytes": 900000000, "spill_experts": 0, "spill_total": 0, "spill_bytes": 0}
         e = self.call("/metrics")[1]["engine"]
         self.assertEqual((e["host_weight_bytes"], e["host_embedding_bytes"], e["expert_total"], e["spill"]), (0, 2576980378, 0, None))
-        js = (TEMPLATE.parent / "web/app.js").read_text(encoding="utf-8")
+        js = "\n".join((TEMPLATE.parent / "web" / f).read_text(encoding="utf-8") for f in ("console-kit.js", "console-panes.js", "app.js"))
         en = (TEMPLATE.parent / "web/i18n-en.js").read_text(encoding="utf-8")   # English wording lives in the dictionary
         self.assertIn("num(eng.host_weight_bytes)", js)          # the page tells a dense model by the field only it reports
         self.assertIn("function drawWeights", js)
@@ -116,7 +117,7 @@ class Http(unittest.TestCase):
         self.assertNotIn("Vision encoder in RAM", js)
 
     def test_the_experts_card_reads_the_engine_when_there_is_no_ledger(self):
-        js = (TEMPLATE.parent / "web/app.js").read_text(encoding="utf-8")
+        js = "\n".join((TEMPLATE.parent / "web" / f).read_text(encoding="utf-8") for f in ("console-kit.js", "console-panes.js", "app.js"))
         en = (TEMPLATE.parent / "web/i18n-en.js").read_text(encoding="utf-8")   # English wording lives in the dictionary
         self.assertIn("eng.expert_slots >= eng.expert_total", js)
         self.assertIn("All in VRAM", en)

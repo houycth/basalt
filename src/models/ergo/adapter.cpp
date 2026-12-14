@@ -3,6 +3,7 @@
 #include "models/ergo/adapter.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/platform/file.hpp"
@@ -63,15 +64,11 @@ public:
     program::GpuModes gpu_modes() const override { return {2, 0, 0}; }   // peer: a second card keeps and computes the most used experts
     int max_slots() const override { return 1; }   // one conversation
 
-    bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
-        if (a == "--diag-rows") o.diag_rows = std::atoi(args.next("--diag-rows"));
-        else if (a == "--expert-profile-save") o.expert_profile_save = args.next("--expert-profile-save");
-        else if (a == "--expert-profile-save-every") o.expert_profile_save_min = std::atof(args.next("--expert-profile-save-every"));
-        else if (a == "--route-prior") return model::parse_route_flag(a, args, o.route, code);
-        else if (a == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
-        else if (a == "--diag-teacher") o.diag_teacher = true;
-        else return false;
-        return true;
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o,
+                    int&) const override {
+        if (row.id == model::Flag::expert_profile_save) { o.expert_profile_save = value.text ? value.text : ""; return true; }
+        if (row.id == model::Flag::expert_profile_save_every) { o.expert_profile_save_min = value.real; return true; }
+        return false;
     }
 
     // A start with the --expert-profile-save file already there places from it.

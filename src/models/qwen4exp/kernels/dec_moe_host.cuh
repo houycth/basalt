@@ -45,7 +45,8 @@ void dec_moe_route(const DmRouteArgs& a, void* stream) {
         basalt::log::error("basalt", "dec_moe_route: %d entries / n_embd %d", a.n_tok * a.k, a.n_embd);
         std::exit(1);
     }
-    const dim3 grid((unsigned) dec_moe_route_blocks(a.n_tok, a.n_embd));
+    const int blocks = (a.mode == 1 && a.xq == nullptr && a.sh_gw == nullptr) ? 1 : dec_moe_route_blocks(a.n_tok, a.n_embd);
+    const dim3 grid((unsigned) blocks);
     if (dm_ada_args(a)) {
         const dim3 rg = a.rows ? grid : dim3(1);
         if (a.stage_src != nullptr) {

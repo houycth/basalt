@@ -16,6 +16,9 @@ namespace basalt::kernels {
 /// Whether the current device runs the chain (the block-scaled FP8 mma: compute capability 12.x).  Below it the pack's
 /// E4M3 rows are read through an 8-bit copy of them instead (hc8_register / hc8_convert_fp8).
 bool hc_fp8_mix_ok();
+/// The widest window the read takes on its stream route, which forms the routed experts' combine (HcFusedArgs::c_parts)
+/// once a feature: a window this narrow leaves its combine to the next read.
+inline constexpr int kHcFp8StreamColumns = 2;
 /// The E4M3 copy of the BF16 matrix `w` (codes [rows][cols], BF16 row scales [rows]), on the current device.  A no-op
 /// where the chain does not run (hc_fp8_mix_ok() false).
 void hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales);

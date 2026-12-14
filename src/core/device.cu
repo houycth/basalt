@@ -277,6 +277,8 @@ DeviceInfo device_info(int ordinal) {
     // The engine has code for one Blackwell compute capability, 8.9 and 8.6 only; a card of another compute capability is
     // refused here rather than failing at its first kernel launch.
     if (!basalt::arch_supported(d.cc_major, d.cc_minor)) {
+        const std::string hint = cuda_cc_package_hint(d.cc_major, d.cc_minor, kCudaCC);
+        if (!hint.empty()) throw CudaError("device " + d.name + " is " + hint, -1);
         throw CudaError("device " + d.name + " reports compute capability " + std::to_string(d.cc_major) + "." +
                             std::to_string(d.cc_minor) + "; basalt needs an NVIDIA GPU of compute capability " +
                             cuda_cc_dotted() + ", 8.9 or 8.6",
