@@ -181,6 +181,8 @@ class DocsIndex:
                 tt_get = term_text.get
                 tf_get = term_flags.get
                 for k in range(lo, hi):
+                    if "_" not in t and len(vocab[k]) > len(t) and vocab[k][len(t)] == "_":
+                        continue   # metric and identifier names (basalt_*), not the word
                     for idx, text_tf, fl in postings[k]:
                         term_text[idx] = tt_get(idx, 0) + text_tf
                         if fl:
