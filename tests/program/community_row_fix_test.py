@@ -95,35 +95,11 @@ with tempfile.TemporaryDirectory() as d:
     odd = os.path.join(d, "odd.json")
     cb.write_text(odd, cb.canonical_row(row(True)))
     files = real_files + [odd]
-
-    def batches(paths, limit=6000):   # Windows' command line (and its environment block) is one 32K string
-        out, size = [], 0
-        for f in paths:
-            if out and size + len(f) + 1 > limit:
-                yield out
-                out, size = [], 0
-            out.append(f)
-            size += len(f) + 1
-        if out:
-            yield out
-
-    ids = []
-    for part in batches(files):
-        ran = subprocess.run([exe, "--ids", *part], capture_output=True, text=True)
-        if ran.returncode != 0:
-            ids = None
-            break
-        ids.extend(ran.stdout.split())
+    ran = subprocess.run([exe, "--ids", "-"], input="\n".join(files) + "\n", capture_output=True, text=True, encoding="utf-8")
     want = [cb.row_id(json.loads(cb.read_text(f))) for f in files]
-    report(f"ids of {len(files)} files match row_id", ids is not None and ids == want, "" if ids is None else " ".join(ids)[:200], "")
-    dups = []
-    for part in batches(real_files):
-        ran = subprocess.run([exe, "--dup", *part], capture_output=True, text=True)
-        if ran.returncode != 0:
-            dups = ["failed"]
-            break
-        dups.extend(ran.stdout.split())
-    report("the real runs hold no duplicate setup", not dups and check(os.path.join(root, "docs", "community"))[0] == 0, " ".join(dups))
+    report(f"ids of {len(files)} files match row_id", ran.returncode == 0 and ran.stdout.split() == want, ran.stdout[:200], ran.stderr)
+    ran = subprocess.run([exe, "--dup", "-"], input="\n".join(real_files) + "\n", capture_output=True, text=True, encoding="utf-8")
+    report("the real runs hold no duplicate setup", ran.returncode == 0 and ran.stdout.strip() == "" and check(os.path.join(root, "docs", "community"))[0] == 0, ran.stdout)
 
     # the setup rule: (name, change, same setup?); C++ and Python agree on each, and the checker refuses the pairs that
     # have two ids (a row that lacks a field matches the row that has it)

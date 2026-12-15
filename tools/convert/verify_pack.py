@@ -1,4 +1,5 @@
-"""Read a .basalt file built from a GGUF back and check it against the GGUF (tools/convert/convert.py --verify).
+"""Read a .basalt file built from a GGUF back and check it against the GGUF: this file as a command, or
+tools/convert/convert.py --verify.
 
   * every section's SHA-256 (the header's) against its bytes;
   * every source tensor found exactly once, where the pack says: the dense index (`dense`, `mtp/dense`), the expert
@@ -10,6 +11,7 @@ Writes nothing; returns True when everything agrees. Needs numpy.
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import re
@@ -145,8 +147,8 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     conv = meta.get("conversions") or {}
     compat_bf16 = bool(conv.get("compat_bf16", False))
     converted = {r["name"]: r for r in conv.get("tensors", []) if isinstance(r, dict) and "name" in r}
-    file_map = np.asarray(np.memmap(pack, dtype=np.uint8, mode="r"))
-    print(f"{pack}: {len(m.names())} sections, {Path(pack).stat().st_size} bytes; source {len(paths)} GGUFs, {len(src.where)} tensors")
+    file_maps = {q: np.asarray(np.memmap(q, dtype=np.uint8, mode="r")) for q in m.parts}
+    print(f"{pack}: {len(m.names())} sections in {len(m.parts)} file(s), {m.total_bytes} bytes; source {len(paths)} GGUFs, {len(src.where)} tensors")
 
     # sections: alignment and checksums
     print("sections:")
@@ -159,7 +161,7 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
         if not ok:
             bad(f"section {name}: " + ("checksum differs" if not sums[name] else "not 2 MiB aligned"))
 
-    section_views = {n: file_map[off:off + size] for n, (off, size, _) in m.sections.items()}
+    section_views = {n: file_maps[q][off:off + size] for n in m.sections for q, off, size in [m.at(n)]}
 
     def section_view(name):
         return section_views[name]
@@ -362,3 +364,27 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
 
     print(f"verify: {'OK' if not problems else str(len(problems)) + ' problems'} in {time.time() - t0:.0f} s")
     return not problems
+
+
+def _main(argv=None) -> int:
+    """The command the module's name promises: the same work as tools/convert/convert.py --verify, on its own."""
+    ap = argparse.ArgumentParser(
+        prog="verify_pack.py",
+        description="Read a .basalt file back and check it against the GGUF it was converted from: every "
+                    "section's SHA-256 and every source tensor's bytes. Writes nothing.")
+    ap.add_argument("pack", help="the .basalt file")
+    ap.add_argument("--gguf", action="append", metavar="FILE", required=True,
+                    help="the source GGUF file(s), in shard order (repeat per shard)")
+    ap.add_argument("--workers", type=int, default=16,
+                    help="threads for the hy4flash check (the standard path reads with its own pools)")
+    a = ap.parse_args(argv)
+    try:
+        ok = verify(a.pack, a.gguf, a.workers)
+    except S.ConvertError as e:                     # a broken source is an error of the command, not a traceback
+        print(f"verify_pack: {e}", file=sys.stderr)
+        return 1
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(_main())
