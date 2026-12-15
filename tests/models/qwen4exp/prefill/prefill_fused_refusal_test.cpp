@@ -21,6 +21,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -64,6 +65,8 @@ struct PrefillFusedRefusalTest {
             std::printf("no CUDA device: skipped\n");
             return 77;
         }
+        int major = 0;
+        const bool fp4_cores = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) == cudaSuccess && major >= 12;
         std::string err;
         const auto s = basalt::models::qwen4exp::active_shape();
         if (!load_layout(s.embd, s.ff, err)) {
@@ -124,6 +127,11 @@ struct PrefillFusedRefusalTest {
                     {"MXFP8", [](Prefill::Run::Chunk::Experts& x) { return x.mx8_flat(); }},
                 };
                 for (const Path& path : paths) {
+                    if (!fp4_cores && std::strcmp(path.name, "flat NVFP4") == 0) {
+                        // the FP4 prompt kernels are built for 12.0+ only; below it NVFP4 experts take MMQ
+                        std::printf("flat NVFP4: no FP4 tensor cores (compute capability %d.x), skipped\n", major);
+                        continue;
+                    }
                     err.clear();
                     const bool got = path.call(e);
                     if (got || err != want) {

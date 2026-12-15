@@ -29,6 +29,7 @@ namespace {
 
 constexpr int N = 2048, HC = 4, D = N * HC, LR = 256;
 int g_fail = 0;
+double g_f8_tol = 1e-4;
 void expect(bool ok, const std::string& what) {
     if (!ok) { std::printf("FAIL: %s\n", what.c_str()); ++g_fail; }
 }
@@ -194,7 +195,8 @@ void check_case(bool f8, int64_t T, bool bench) {
     }
     std::printf("%s T=%lld: vs CPU double: max abs %.3g, max rel (floor 1e-3) %.3g, |ref| max %.3g\n", name, (long long) T,
                 max_abs, max_rel, ref_max);
-    expect(max_abs < 1e-4 * std::max(1.0, ref_max), std::string(name) + ": mix within 1e-4 of the double reference");
+    const double tol = f8 ? g_f8_tol : 1e-4;
+    expect(max_abs < tol * std::max(1.0, ref_max), std::string(name) + ": mix within tolerance of the double reference");
     // chunk width and place do not change a token's bits: rows [T/3, T/3 + 77) run as a chunk of their own
     const int64_t r0 = T / 3, nr = 77;
     Dev e;
@@ -231,6 +233,9 @@ int main(int argc, char** argv) {
     const bool bench = !(argc > 1 && std::string(argv[1]) == "--no-bench");
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) { std::printf("no CUDA device: skipped\n"); return 77; }
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) == cudaSuccess && major < 12)
+        g_f8_tol = 2e-3;   // 8.9's E4M3 mma leaves a wider mix error than 12.0's (prefill_f8_ada_test's bound)
     basalt::models::qwen4exp::active_shape_index_ref() = basalt::models::qwen4exp::kA3bShape;
     for (const int64_t T : {int64_t{1000}, int64_t{8192}}) {
         check_case(true, T, bench && T == 8192);
