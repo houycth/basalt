@@ -79,6 +79,49 @@ class Qwen4Exp(Arch):
                 at += n
         model.where.clear()
         model.where.update(where)
+        self._quantize_bf16_attn_kv(model)
+
+    @staticmethod
+    def _quantize_bf16_attn_kv(model):
+        """The QSA layers' attn_k / attn_v projections are served natively only when quantized, from the `gguf` section;
+        a GGUF that keeps them BF16 (ISTA-DASLab's GSQ-RCO packs) fails at load with "not served natively". Round them
+        once to Q8_0 (ggml's reference rounding) into a side file that stands in for their source bytes."""
+        import atexit
+        import os
+        import tempfile
+        import types
+        import numpy as np
+        from model_sections import q8_0
+        names = [n for n, (g, t, p) in model.where.items()
+                 if re.fullmatch(r"blk\.\d+\.attn_[kv]\.weight", n) and t.type_name == "BF16" and int(t.shape[0]) % 32 == 0]
+        if not names:
+            return
+        fd, side = tempfile.mkstemp(prefix="qwen4exp-attn-kv-q8_0-", suffix=".bin")
+        side = Path(side)
+
+        def cleanup():
+            try:
+                side.unlink()
+            except OSError:
+                pass          # a Windows memmap may still hold the side file until the process exits
+        atexit.register(cleanup)
+        g_side = types.SimpleNamespace(data_start=0, metadata={}, path=side)
+        at = 0
+        with os.fdopen(fd, "wb") as out:
+            for n in names:
+                g, t, p = model.where[n]
+                with open(p, "rb") as f:
+                    f.seek(g.data_start + t.offset)
+                    raw = np.frombuffer(f.read(t.expected_bytes()), dtype=np.uint16)
+                vals = (raw.astype(np.uint32) << 16).view(np.float32)
+                data = q8_0(vals)
+                pad = (-at) % 32
+                out.write(b"\0" * pad)
+                at += pad
+                model.where[n] = (g_side, dataclasses.replace(t, type_id=8, type_name="Q8_0", offset=at), side)
+                out.write(data)
+                at += len(data)
+        print(f"note: {len(names)} BF16 attn_k/attn_v tensors rounded to Q8_0", flush=True)
 
     @staticmethod
     def drop_nextn(model, kv):
