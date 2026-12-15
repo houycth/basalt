@@ -386,8 +386,10 @@ print("INFO engine=fake context=4096", flush=True)
 print("READY 4096 stop", flush=True)
 for raw in sys.stdin:
     if raw.startswith("GEN"):
+        import time
         print("INFO running=1 preempted=1 preemptions=1 preempted_slots=1", flush=True)
         print("T 65", flush=True)
+        time.sleep(0.05)
         print("INFO running=2 preempted=0 preemptions=1 preempted_slots=-", flush=True)
         print("DONE 1 3 1.0 1.0 stop 0 0 0 0 0 0 0 0.0 2 0", flush=True)
     elif raw.startswith("QUIT"):
@@ -403,22 +405,24 @@ class EngineProcess(unittest.TestCase):
             real = subprocess.Popen
             with mock.patch.object(subprocess, "Popen", lambda cmd, **kw: real([sys.executable, str(script)], **kw)):
                 engine = ProcessEngine("basalt", [], log=str(Path(d) / "engine.log"))
-                self.addCleanup(engine.close)
-                stamps = {}
-                before = time.time()
-                self.assertEqual([t for t in engine.generate([1, 2, 3], 4, {}, threading.Event(), stamps=stamps)
-                                  if t is not None], [65])
-                self.assertGreaterEqual(stamps["admitted"], before)
-                first = stamps["admitted"]
-                list(engine.generate([1, 2, 3], 4, {}, threading.Event(), stamps=stamps))
-                self.assertEqual(stamps["admitted"], first)           # a later pass keeps the first read
-                deadline = time.monotonic() + 5
-                while engine.info.get("preempted") != 0 and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                self.assertEqual(engine.info["preemptions"], 1)
-                took = engine.preempts.seconds()
-                self.assertGreater(took, 0)
-                self.assertEqual(engine.preempts.seconds(), took)    # nothing preempted now: it stays
+                try:
+                    stamps = {}
+                    before = time.time()
+                    self.assertEqual([t for t in engine.generate([1, 2, 3], 4, {}, threading.Event(), stamps=stamps)
+                                      if t is not None], [65])
+                    self.assertGreaterEqual(stamps["admitted"], before)
+                    first = stamps["admitted"]
+                    list(engine.generate([1, 2, 3], 4, {}, threading.Event(), stamps=stamps))
+                    self.assertEqual(stamps["admitted"], first)           # a later pass keeps the first read
+                    deadline = time.monotonic() + 5
+                    while engine.info.get("preempted") != 0 and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertEqual(engine.info["preemptions"], 1)
+                    took = engine.preempts.seconds()
+                    self.assertGreater(took, 0)
+                    self.assertEqual(engine.preempts.seconds(), took)    # nothing preempted now: it stays
+                finally:
+                    engine.close()
 
 
 if __name__ == "__main__":
