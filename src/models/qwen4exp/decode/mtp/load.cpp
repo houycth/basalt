@@ -367,6 +367,30 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
                     if (t.dev == nullptr) { err = "mtp: no FP8 copy of " + t.name + " (the pack's hc_fp8 section)"; return false; }
                     tensors_.push_back(t);
                 }
+            // The injections stay BF16 in the dense blob, with copies beside them; an hc_fp8 pack has no hc8 table for
+            // them, so build the copies from the landed rows (load/weights.cpp does the same for the main model's).
+            for (const Tensor& t : tensors_) {
+                if (t.kind != "bf16" || !t.name.ends_with("block_inject_weight.weight")) continue;
+                if (t.rows <= 0 || t.cols <= 0 || t.cols % 32 != 0) {
+                    err = "mtp: bad hyper-connection injection shape: " + t.name;
+                    return false;
+                }
+                const uint16_t* w = reinterpret_cast<const uint16_t*>(dense_ + t.off);
+                const int rows = (int) t.rows, cols = (int) t.cols, dev = device_;
+                const std::string name = "mtp." + t.name;
+                plan.after_reads([w, rows, cols, name, dev](std::string& e) {
+                    int prev = 0;
+                    cudaGetDevice(&prev);
+                    const bool set = cudaSetDevice(dev) == cudaSuccess;
+                    if (set) basalt::kernels::hc8_prepare(w, rows, cols);
+                    const int8_t* q = nullptr;
+                    const uint16_t* s = nullptr;
+                    const bool ok = set && basalt::kernels::hc8_lookup(w, &q, &s, nullptr);
+                    if (set) (void) cudaSetDevice(prev);
+                    if (!ok) e = "mtp hc8: no 8-bit copy of " + name;
+                    return ok;
+                });
+            }
         } else if (basalt::kernels::hc8_enabled()) {   // the draft layer's reads on 8-bit copies too
             const int LR = (int) g.hc_lr, D = (int) (g.hc * g.n_embd), HCn = (int) g.hc;
             for (const char* p : {"attn_hyper_connection.", "mlp_hyper_connection.", "hyper_connection_mixer."}) {
