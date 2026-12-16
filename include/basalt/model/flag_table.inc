@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 eb39e2ad322ea1a3aa18871d6c25e51da96bc0e58c6fd5d15cec68ecb40be84e
+// table sha256 9da18c1f79bec7c1610747fcf2534fe4d599cf06811cbe402710f27adff2893a
 // models sha256 b5f62f5c641b1975a401feb55af03c74e882632c582e5c3a81cea24f7ff442b1
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -96,6 +96,7 @@ BASALT_FLAG(mtp_window, "--mtp-window", I64, false, false, 0x1, 0x0, 0, "", "", 
 BASALT_FLAG(no_capture, "--no-capture", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(no_pool, "--no-pool", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(no_prompt_skip, "--no-prompt-skip", Switch, false, false, 0x2, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(no_prompt_split, "--no-prompt-split", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(peer_adapt_swaps, "--peer-adapt-swaps", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(peer_exclusive, "--peer-exclusive", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(peer_reserve_mib, "--peer-reserve-mib", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
