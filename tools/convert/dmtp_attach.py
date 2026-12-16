@@ -17,8 +17,9 @@ from dfly_attach import read_header
 
 SECTION = "dmtp"
 ROTARY_FACTOR = 0.25
-# the models a published DMTP draft exists for; a pack of any other model does not take one
-DMTP_MODELS = ("Qwen4-35B-A3B",)
+# the models a published DMTP draft exists for, and the NVFP4 re-pack of the same architecture; a pack of any other
+# model does not take one
+DMTP_MODELS = ("Qwen4-35B-A3B", "Swift-Qwen4-35B-A3B NVFP4")
 CONV_KERNEL = 2
 CONV_PROJ_ROWS = 512
 

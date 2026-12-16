@@ -130,8 +130,9 @@ void lane_workspace(int64_t N, int64_t lr, int64_t cr, int64_t wide, int64_t NT,
     need(small, cr, {N}, 1);
 }
 
-// The models a published DMTP draft exists for; a pack of any other model does not take one.
-const char* const draft_models[] = {"Qwen4-35B-A3B"};
+// The models a published DMTP draft exists for, and the NVFP4 re-pack of the same architecture; a pack of any other
+// model does not take one.
+const char* const draft_models[] = {"Qwen4-35B-A3B", "Swift-Qwen4-35B-A3B NVFP4"};
 
 // The pack's model, read from the GGUF metadata's general.name; a trailing parenthesized part (the
 // projector's tag) is not the model's name, and an unnamed pack reads as empty.
