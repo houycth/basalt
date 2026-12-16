@@ -262,7 +262,7 @@ class IdleSleepRefusal(unittest.TestCase):
         self.assertEqual(engine.sleeps, 1, "the second idle round asked the engine again")
         warnings = [line for line in said.getvalue().splitlines() if "stays awake" in line]
         self.assertEqual(len(warnings), 1, warnings)                          # warned once, not per round
-        svc.last_request_at = time.time()                                     # a request happened: retry once
+        svc.last_request_at = svc.started_at - 1.0                            # a request happened: retry once (distinct from started_at on Windows' coarse clock)
         said = io.StringIO()
         with contextlib.redirect_stdout(said):
             self.assertEqual(svc.sleep(idle_for=0), "unsupported")

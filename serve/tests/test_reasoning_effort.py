@@ -13,6 +13,7 @@ from serve.engine.mock import MockEngine
 from serve.frontend import EFFORT_TIERS, ChatTemplate, anthropic_to_messages, effort_kwargs, openai_to_messages
 from serve.handler import serve
 from serve.models.deepseek41 import DeepSeek41, DeepseekTemplate
+from serve.models.ergo import Ergo
 from serve.models.ernie55 import Ernie55
 from serve.models.gemma4 import Gemma4
 from serve.models.glm5next import Glm5Next
@@ -126,6 +127,7 @@ def tier_service(dialect, source="", effort=None):
 def dialect_services(effort=None):
     return [(name, tier_service(dialect, source, effort)) for name, dialect, source in (
         ("qwen", Qwen(), TEMPLATE.read_text(encoding="utf-8")), ("qwen4", Qwen4(), ""), ("deepseek41", DeepSeek41(), ""),
+        ("ergo", Ergo(), fixture("ergo_chat_template.jinja")),
         ("ernie55", Ernie55(), ""),
         ("glm5next", Glm5Next(), fixture("glm5next_chat_template.jinja")),
         ("hy4flash", Hy4Flash(), fixture("hy4_flash_chat_template.jinja")),

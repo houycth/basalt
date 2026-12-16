@@ -22,6 +22,8 @@ MSVC_EXPERT_OBJ = re.compile(r"(?:^|/)kernels_cpu\.dir/(?:[^/]+/)?expert\.obj$")
 # A long instruction wraps onto continuation lines that carry no mnemonic, so the mnemonic is required.
 EVEX = re.compile(r"^\s*[0-9a-f]+:[\t ]+62 [0-9a-f ]*\t\s*[a-z]")
 STATIC_INIT = re.compile(r"^\?\?__E|^_GLOBAL__sub_I_|^__cxx_global_var_init|^_GLOBAL__I_")
+# MSVC labels switch jump tables in .text as $LN...; llvm-objdump disassembles the table bytes as code.
+JUMP_TABLE_LABEL = re.compile(r"^\$LN\d+$")
 
 
 def is_dedicated_avx512(obj):
@@ -55,7 +57,7 @@ def scan(tool, obj):
             guarded.add(sym)
         elif sym and EVEX.match(line):
             found.setdefault(sym, [0, line.strip()])[0] += 1
-    return {k: v for k, v in found.items() if k not in guarded}
+    return {k: v for k, v in found.items() if k not in guarded and not JUMP_TABLE_LABEL.match(k)}
 
 
 def main(argv=None):

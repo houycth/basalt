@@ -168,6 +168,8 @@ much faster than the MTP on structured output (nearly every draft kept, over 7 t
 
 ## Speed
 
+**An older card (this fork):** an RTX 3090 alone decodes Qwen4-35B-A3B at 238 tok/s with the drafter (84% of drafts accepted; decode speed [on an Ampere card](../configuration/gpus.md#an-ampere-sm_86-card)).
+
 Decode windows run the experts on the card with 16-bit activations on the tensor-core tiles, with or without experts spilled,
 and a peer card runs its experts on the same tiles. The experts the CPU computes, and the main card's share beside a peer or
 a layer split while experts spill, read 8-bit activations (q8_1, one scale per 32 values), which measures the same on quality
