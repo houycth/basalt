@@ -390,7 +390,7 @@ int main() {
             d.launch_rows = 2048;
             basalt::prefill::PeerShare share;
             std::string err;
-            if (!share.open(0, 1, d, err)) throw std::runtime_error(err);
+            if (!share.open(0, peer_dev, d, err)) throw std::runtime_error(err);
             basalt::prefill::PeerShare::Layer Lz = L;
             Lz.zero_copy = (mmq::read_past_bytes(kGu, N) == 0 && mmq::read_past_bytes(kDown, FF) == 0);
             cudaEvent_t a, b;
@@ -482,7 +482,7 @@ int main() {
 
         // the products' rates: main card products alone; the second card's whole share (copies in and out included)
         const double macs = (double) R * 3.0 * N * FF;
-        const basalt::core::DeviceRates r0 = basalt::core::device_rates(0), r1 = basalt::core::device_rates(1);
+        const basalt::core::DeviceRates r0 = basalt::core::device_rates(0), r1 = basalt::core::device_rates(peer_dev);
         std::printf("main card products: %.0f us for %lld rows, %.1f TFLOP/s, %.0f MACs per SM-cycle\n", main_ms * 1e3,
                     (long long) R, 2 * macs / (main_ms * 1e-3) / 1e12, r0.sm_hz > 0 ? macs / (main_ms * 1e-3) / r0.sm_hz : 0.0);
         std::printf("second card share: %.0f us for %lld rows, %.1f TFLOP/s, %.0f MACs per SM-cycle (transport included)\n",
