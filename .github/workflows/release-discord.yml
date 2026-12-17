@@ -1,6 +1,6 @@
 name: release-discord
 
-# A published release is announced in the Discord's #announcements through a channel webhook
+# A published release is announced in the Discord's #announcements (a prerelease, such as a test build for an issue, is not) through a channel webhook
 # (repository secret DISCORD_RELEASE_WEBHOOK). The announcement is a plain message: the release name, its link, the start of its notes cut at a whole line, and a link to the rest. `workflow_dispatch` announces an existing release again, and is how release.yml announces a draft it published (a publish by the workflow's own token starts no workflow).
 on:
   release:
@@ -17,8 +17,8 @@ permissions:
 
 jobs:
   announce:
-    # the Discord is upstream's: a fork's release is not announced there
-    if: github.repository == 'jesdga95/basalt'
+    # the Discord is upstream's: a fork's release is not announced there; a prerelease is not announced either
+    if: github.repository == 'jesdga95/basalt' && (github.event_name == 'workflow_dispatch' || !github.event.release.prerelease)
     runs-on: ubuntu-24.04
     steps:
       - name: Post to Discord
