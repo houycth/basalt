@@ -362,6 +362,57 @@ the fallback so the trap is never launched.
   tolerance the fork left as it is) and `prefill_mmq_mxfp4_test`'s IQ2_XS/IQ2_S gate/up margin above.  The server's
   Python tests were not run here (no fastapi/pytest on this machine); the Python sources compile.
 
+## Upstream 0.10.0+761: Mistral 5 Nano, Muse Glimmer 1.5, tensor mode (merged 2026-12-21)
+- Merge of upstream `3f481ef20` (761 commits since `5b883398c`) into the fork; 34 conflicted files kept the fork's Ada/Ampere
+  paths and upstream's new code, including `gpu_select.cpp` (`arch_supported()` accepts the fork's Ada/Ampere cards in every
+  mode), `native_mmvq.cu` (`q8p_ada` over the new `Q8Planes[3]`), `moe_tile.cu` (Ada per-tile fallback beside `e.ff == 256`),
+  `gdn_prompt.cu` (Ada lockstep plus upstream `HK`), `mid_chain.cu` (Ada path plus `a3b_tp2`), `fp4_dense.cu` (upstream F32
+  SwiGLU / quantize epilogue on `kernel_ada`; the pad rows' token scales zeroed as `quantize_static` does), `moe_mxfp8.cu`
+  (upstream W4/dynamic `LiveMT` kernel with f16-mma `mma_mxfp8_ada` / `mma_mxfp8_ada_e2m1` below 10.0), `conversation_store.cpp`,
+  `serve/engine/process.py`, `serve/models/__init__.py`, `tools/tokenizer.py`, docs/flags/tests.
+- New upstream model **Mistral 5 Nano** (`src/models/mistral5`):
+  - `mistral5_kernels` and `mistral5_kernels_parity` build for `${BASALT_CUDA_ARCHS_A}` (89-real beside 120a-real; a
+    120-only build is unchanged).
+  - `streams.cu`: `step_kernel`'s cluster exists from 9.0; below it (and in a 89-only build) `stream_step` takes
+    `step_rows_kernel`, whose sum order is the same.
+  - `ops.cu`'s prompt scan (`gdp_scan_prompt_kernel`, bulk copies/mbarriers) runs below 9.0 as `ops_ada.cu`'s
+    `gdp_scan_prompt_ada_kernel`: ordinary loads stage one row per `__syncthreads()`, same arithmetic and bitwise hashes.
+    (`gdp_scan_prompt_ada` lives in its own file to keep `ops.cu` under the 1000-line limit.)
+  - `sdsa.cu`: the indexer's block-scaled `mxf8f6f4` mma is emulated below 12.0 by two f16 `m16n8k16` products from the same
+    fragments (`e4m3x2_h2`, exact E4M3->f16), bit-identical between the wide and decode kernels; `sdsa_parity` passes.
+  - `q8_1_put.cuh`: below 9.0 its q8_1 block uses native_mmvq's fast-math `.ftz` abs/max/add/div arithmetic so its codes and
+    scales match `native_quantize_q8_1` bit for bit (the normal-TU IEEE division differed by one code on the parity data).
+  - `bench_mma_peak.cu` traps below 12.0 and `run_mma_peak_bench` prints a skip; only `--bench` reaches it.
+  - Prompt projections use `prefill::mxfp8`, whose MXFP8 and E2M1-weight forms already have Ada fallbacks; its `relu2`
+    epilogue path handles Mistral 5's W4 experts.
+- New upstream model **Muse Glimmer 1.5** (`src/models/museglimmer`):
+  - `attn_prompt.cu`: the TMA producer/consumer kernel is guarded below 9.0; `attn_prompt_ada_kernel` runs the same block
+    mapping and tile grid synchronously (all threads stage each swizzled fp16 tile of F16/I8/F8/N4 keys and values, then the
+    consumer warps run the same qk/soft_pv math). Ring-wrap keys map through `key % cap`; `attn_parity` (F16/I8) and
+    `kv_nvfp4_parity` (N4, prompt + decode) pass.
+  - `stq_prompt_internal.cuh` + `stq_prompt.cu`: the block-scaled `mxf8f6f4` prompt modes (`Mxfp8All`, `Hybrid`) need compute
+    capability 12.0; below it `effective_prompt_mode()` takes the existing FP16->FP32 path (higher activation precision).
+    `stq_dense.cu` skips `stq_prompt_mxfp8_prepare_device` below 12.0. Dense and prompt STQ parity tests pass on 8.9.
+  - The pack-dependent GPU tests (`museglimmer_forward`, `_draft`, `_batch_draft`, `_kv_state`, `_attn_w4a4`,
+    `_vision_pack`) return 77 without a pack; their tests now carry `SKIP_RETURN_CODE 77`.
+  - Prompt NVFP4 dense products use the existing `fp4_dense` Ada kernel; decode uses the Ada window_gemm path.
+- `window_gemm.cu/.cuh` and `window_gemm_nvfp4.cu`: upstream's TMA-only prompt kernels are guarded below 9.0 and the fork's
+  restored `nvfp4_narrow`/`nvfp4_swiglu_narrow` cp.async kernels run there; `tma_device()` picks the path per device.
+- Test adaptations for 8.9/8.6: `tests/kernels/mmvq_mx_parity.cu` stores the Ada MXFP8 frozen hashes below 9.0 (Blackwell's
+  values stay for 9.0+); `src/prefill/i8_gemm.cu`'s `launch_ada` takes the new `act_scales` argument so sliced outputs read
+  the full plane's token scales; `tp_allreduce_parity` builds for `${BASALT_CUDA_ARCHS_A}`; `peer_share_parity` uses
+  `peer_dev` for its invalid-share checks on a one-card host.
+- Validation on the RTX 4060 Ti (no large model run): `ada_build.bat` BUILD OK (sm_89, all models); CI lint checks pass
+  (`platform_boundary`, `stderr_logging`, `check_cu_includes`, `check_file_lines`, `check_model_layering`,
+  `check_benchmarks`, `flags/gen --check`, `check_isa_isolation build-ada` 0 AVX-512 functions); CPU ctest 213/213 passed
+  (2 pack/device skips); full GPU suite 267 tests: 237 passed (after fixing `i8_gemm_epilogue_test` and `mmvq_mx_parity`
+  and rerunning `inkling2_prompt_parity` at 321 s), 26 skipped by pack/two-card/device, 4 pre-existing failures
+  (`ds41_vision_reserve_test`, `dense_ops_parity`, `i8p_head_parity`, `moe_fp4_tma_test`); `moe_mxfp8_test`,
+  `mistral5_kernels_parity`, `mistral5_sdsa_parity`, `museglimmer_*_parity`, `fp4_dense_tma_test` all pass. Server pytest
+  2671 passed / 53 skipped (4 Windows-only files excluded), tools pytest 813 passed / 40 skipped, migrations unittest 18 OK,
+  node web-logs test passed. No sm_120 or mixed `120;89` build was rebuilt in this pass; the sm_120 paths are guarded by
+  `__CUDA_ARCH__` preprocessor branches only.
+
 ## When a new build fails on the card
 An illegal-instruction or launch failure means a `__trap()` stub was launched: rerun with `CUDA_LAUNCH_BLOCKING=1`
 (and `compute-sanitizer`) to find the kernel, then the runtime predicate that should have excluded it.

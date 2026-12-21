@@ -14,6 +14,7 @@ Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
         const int64_t head[4] = {st_.rope_delta, pos, st_.tail_cell, valid};
         s.head.assign((const uint8_t*) head, (const uint8_t*) head + sizeof head);
     } else {
+        if (!join_commit()) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
         s.head.assign(kHeadBytes, 0);
     }
     s.regions.clear();
@@ -49,6 +50,7 @@ Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
 
 Result Session::running_restored(int64_t pos, const uint8_t* head) {
     pend_T_ = 0;
+    committed_ = -1;
     int64_t h[4];
     std::memcpy(h, head, sizeof h);
     const int64_t W = block_ ? std::min<int64_t>(m_.w.dflash.window, st_.dctx_cap) : 0;
@@ -65,7 +67,7 @@ Result Session::running_restored(int64_t pos, const uint8_t* head) {
 
 // No cache to lend: all it holds is state the driver moves to host memory. Both cards' work is finished first.
 Result Session::set_low_memory(bool low, int64_t&) {
-    if (!sync_chain(st_)) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
+    if (!join_commit() || !sync_chain(st_)) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
     std::string e;
     if (!(low ? core::suspendable::sleep(e) : core::suspendable::wake(e))) return {Status::Error, m_.o.arch + ": " + e};
     return {};
@@ -109,7 +111,7 @@ Result Session::kv_back(int64_t positions) {
 void Session::kv_trim(int64_t positions) {
     const core::OnDevice on(m_.dev);
     if (positions <= 0 && !st_.pooled.empty()) {
-        if (!sync_chain(st_)) return;
+        if (!join_commit() || !sync_chain(st_)) return;
         drop_graphs(st_);
     }
     st_.pooled.trim(positions, m_.kv_pool);
@@ -183,7 +185,7 @@ Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positi
 }
 
 Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
-    if (!sync_chain(st_)) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
+    if (!join_commit() || !sync_chain(st_)) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
     if (kv.size() != kv_layers() + (drafter_ ? 1 : 0)) return fail(m_.o.arch + ": a parked conversation has other caches");
     if (positions < 0 || positions > m_.o.max_context) return fail(m_.o.arch + ": a parked conversation is longer than the context");
     if (Result b = kv_back(positions); !b.ok()) return b;
@@ -226,6 +228,7 @@ Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64
         if (!ok) return fail(m_.o.arch + ": a parked conversation has other caches");
     }
     pend_T_ = 0;
+    committed_ = -1;
     return {};
 }
 

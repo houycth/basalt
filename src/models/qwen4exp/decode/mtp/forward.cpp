@@ -22,15 +22,22 @@ bool dec_draft_ada() {   // `--exp hc_fused_ada=0` keeps the three-kernel reads 
                            basalt::models::qwen4exp::shape_is_flash() && basalt::core::exp_flag("hc_fused_ada", 1) != 0;
     return on;
 }
-bool dec_draft_hcf() {
-    // the fused read is built for Flash-Next's widths
-    static const bool on = (basalt::kernels::hc_fused_supported() && basalt::models::qwen4exp::shape_is_flash()) || dec_draft_ada();
-    return on;
-}
 void draft_hc_read(const basalt::kernels::HcFusedArgs& a, void* stream) {
     if (dec_draft_ada()) basalt::kernels::hc_fused_ada_read(a, stream);
     else basalt::kernels::hc_fused_read(a, stream);
 }
+
+}  // namespace
+
+// Every hyper-connection read of the round and chain graphs (and the MLP read's router) as the one-kernel read, whose
+// bits are fused_gr_read_multi's.
+bool mtp_detail::dec_draft_hcf() {
+    // the fused read is built for Flash-Next's widths
+    static const bool on = (basalt::kernels::hc_fused_supported() && basalt::models::qwen4exp::shape_is_flash()) || dec_draft_ada();
+    return on;
+}
+
+namespace {
 
 // The one-kernel hyper-connection read of the rows fa[0..T) (rows at the layer's fixed strides)
 basalt::kernels::HcFusedArgs hcf_args(const basalt::kernels::FusedGrArgs* fa, int T, float* xn, int n_embd) {

@@ -735,7 +735,7 @@ struct StreamK {
 };
 template <class C>
 void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, cudaStream_t stream,
-            int splits = 1, int* part = nullptr, StreamK sk = {}, bool persist = false) {
+            const float* act_scales, int splits = 1, int* part = nullptr, StreamK sk = {}, bool persist = false) {
     static std::atomic<bool> raised[64];
     int dev = 0;
     cudaGetDevice(&dev);
@@ -758,7 +758,7 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
         tiles += (int) ((s.rows + C::BR - 1) / C::BR);
         p.part_ld += (int) s.rows;
     }
-    p.a_scale = plane_scales(const_cast<void*>(act), tokens, w_cols);
+    p.a_scale = act_scales ? act_scales : plane_scales(const_cast<void*>(act), tokens, w_cols);
     p.nseg = nseg;
     p.ntok = (int) tokens;
     const int tok_all = (int) ((tokens + C::BT - 1) / C::BT);
@@ -817,7 +817,7 @@ bool bulk_ok() {
 
 template <class C>
 void launch_ada(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi,
-                cudaStream_t stream) {
+                cudaStream_t stream, const float* act_scales) {
     static std::atomic<bool> raised[64];
     int dev = 0;
     cudaGetDevice(&dev);
@@ -842,7 +842,7 @@ void launch_ada(const Segment* seg, int nseg, int64_t w_cols, const void* act, i
         tiles += (int) ((s.rows + C::BR - 1) / C::BR);
         p.part_ld += (int) s.rows;
     }
-    p.a_scale = plane_scales(const_cast<void*>(act), tokens, w_cols);
+    p.a_scale = act_scales ? act_scales : plane_scales(const_cast<void*>(act), tokens, w_cols);
     p.nseg = nseg;
     p.ntok = (int) tokens;
     p.tok_tiles = (int) ((tokens + C::BT - 1) / C::BT);
@@ -855,11 +855,11 @@ void launch_ada(const Segment* seg, int nseg, int64_t w_cols, const void* act, i
 
 // the tile per token count: the TMA routing's own widths, one CTA a tile over the whole K
 void gemm_ada_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi,
-                        cudaStream_t stream) {
-    if (tokens <= 32) launch_ada<Tiny>(seg, nseg, w_cols, act, tokens, epi, stream);
-    else if (tokens < 128) launch_ada<Small>(seg, nseg, w_cols, act, tokens, epi, stream);
-    else if (tokens <= 256) launch_ada<Mid>(seg, nseg, w_cols, act, tokens, epi, stream);
-    else launch_ada<Big>(seg, nseg, w_cols, act, tokens, epi, stream);
+                        cudaStream_t stream, const float* act_scales) {
+    if (tokens <= 32) launch_ada<Tiny>(seg, nseg, w_cols, act, tokens, epi, stream, act_scales);
+    else if (tokens < 128) launch_ada<Small>(seg, nseg, w_cols, act, tokens, epi, stream, act_scales);
+    else if (tokens <= 256) launch_ada<Mid>(seg, nseg, w_cols, act, tokens, epi, stream, act_scales);
+    else launch_ada<Big>(seg, nseg, w_cols, act, tokens, epi, stream, act_scales);
 }
 
 }  // namespace
@@ -976,27 +976,28 @@ Route route(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, Epilog
 }
 
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream,
-                    void* ws, size_t ws_bytes) {
+                    void* ws, size_t ws_bytes, const float* act_scales) {
     if (tokens <= 0 || nseg < 1) return;
-    if (tokens <= kGemvMaxT) return gemv_segmented(seg, nseg, w_cols, act, tokens, epi, stream);
+    if (tokens <= kGemvMaxT) return gemv_segmented(seg, nseg, w_cols, act, tokens, epi, stream, act_scales);
     int64_t rows = 0;
     check(seg, nseg, w_cols, tokens, rows);
     const cudaStream_t st = (cudaStream_t) stream;
     // below 9.0: the same sums on cp.async and int8 mma, one CTA a tile (no TMA, split K or stream-K)
-    if (!bulk_ok()) return gemm_ada_segmented(seg, nseg, w_cols, act, tokens, epi, st);
+    if (!bulk_ok()) return gemm_ada_segmented(seg, nseg, w_cols, act, tokens, epi, st, act_scales);
     int* part = static_cast<int*>(ws);
     Plan pl = plan_of(seg, nseg, w_cols, tokens, rows, part != nullptr ? ws_bytes : 0);
     if (pl.sk.ctas > 0) {
         pl.sk.sums = part;
-        return launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, 1, nullptr, pl.sk);
+        return launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, act_scales, 1, nullptr, pl.sk);
     }
-    if (pl.bt == Tiny::BT) return launch<Tiny>(seg, nseg, w_cols, act, tokens, epi, st, pl.splits, part);
-    if (pl.bt == Small::BT) return launch<Small>(seg, nseg, w_cols, act, tokens, epi, st, pl.splits, part);
-    if (pl.bt == Mid::BT && pl.br == Mid::BR) return launch<Mid>(seg, nseg, w_cols, act, tokens, epi, st);
-    launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, pl.splits, part, {}, pl.persist);
+    if (pl.bt == Tiny::BT) return launch<Tiny>(seg, nseg, w_cols, act, tokens, epi, st, act_scales, pl.splits, part);
+    if (pl.bt == Small::BT) return launch<Small>(seg, nseg, w_cols, act, tokens, epi, st, act_scales, pl.splits, part);
+    if (pl.bt == Mid::BT && pl.br == Mid::BR) return launch<Mid>(seg, nseg, w_cols, act, tokens, epi, st, act_scales);
+    launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, act_scales, pl.splits, part, {}, pl.persist);
 }
 
-void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream) {
+void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream,
+                    const float* act_scales) {
     if (tokens <= 0 || nseg < 1) return;
     if (nseg > kMaxSegments || w_cols % 16 != 0 || tokens > kGemvMaxT) {
         basalt::log::error("basalt", "i8 gemv: %d segments of %lld columns, %lld tokens", nseg, (long long) w_cols,
@@ -1015,7 +1016,7 @@ void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         p.seg[i] = {s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols), s.dst, s.ld_dst, (int) s.rows, 0};
         rows += s.rows;
     }
-    p.a_scale = plane_scales(const_cast<void*>(act), tokens, w_cols);
+    p.a_scale = act_scales ? act_scales : plane_scales(const_cast<void*>(act), tokens, w_cols);
     p.nseg = nseg;
     p.ntok = (int) tokens;
     p.epi = (int) epi;

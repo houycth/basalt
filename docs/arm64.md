@@ -81,6 +81,14 @@ carve-out and leaves out what the virtual memory API maps (the elastic KV, a seg
 figure as at most NVML's, which counts the carve-out alone. The GPU has no DXGI non-local budget: host registrations take what the
 driver grants, as on Linux.
 
+When an integrated GPU holds every routed expert in device memory and no explicit `--resident-budget-gib` is set, the
+planner skips duplicating lendable expert slots and adaptive swap spares in host RAM (charging only the locked
+checkpoint pool ahead of cache sizing rather than probing `cudaHostAlloc` against unified memory). Evicted or lent slots
+refill directly from the mapped expert file instead of copying back into host RAM homes. When `--ple-io` is omitted on
+an integrated GPU, Basalt selects `--ple-io ram` automatically only when the n-gram table, routed experts (net of any
+dedicated carve-out for physical RAM), `--ram-reserve-mib`, and a 6 GiB safety margin fit within both available physical
+RAM and remaining OS commit charge; passing `--ple-io direct` or `--ple-io ram` always takes precedence.
+
 ## Benchmarks
 
 NVML reads little of an integrated GPU: no power limit or real PCIe link, and on Linux no memory size (on Windows it reports the
@@ -94,7 +102,7 @@ requires on an integrated GPU (the SoC's limit is the system's, not the GPU's) a
 ## Quality
 
 The GPU kernels are the discrete card's, compiled for 12.1, and give the same output as on that card. The NEON expert kernels sum in a different order from the AVX-512 ones, so CPU
-experts are not bit-identical to an x86 build.
+experts are not bit-identical to an x86 build. EXL3's NEON path follows the scalar EXL3 row accumulation order.
 
 ## Limits
 
@@ -105,4 +113,3 @@ experts are not bit-identical to an x86 build.
 - The GPU kernels are the ones of the discrete card, compiled for 12.1; nothing is tuned for the integrated GPU's memory.
 - Output of the NEON kernels is not bit-identical to the x86 kernels: greedy tokens can differ from an x86 build of the same pack
   when experts run on the CPU.
-- No NEON EXL3 kernels: an EXL3 pack is refused on Arm64.

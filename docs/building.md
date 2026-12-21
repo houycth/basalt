@@ -23,7 +23,7 @@ needs 3.24.
 ## The server's Python environment
 
 The `python_env` target, part of every build, runs `uv sync --locked --inexact` in the source tree: `.venv` there gets the
-packages `pyproject.toml` names at the versions `uv.lock` pins, and uv installs a Python 3.12+ when the machine has none.
+packages `pyproject.toml` names at the versions `uv.lock` pins, and uv installs a Python 3.12-3.14 when the machine has none.
 `basalt serve` runs the server with that interpreter. Packages added to `.venv` by hand are left in place. The build runs it
 again after `pyproject.toml` or `uv.lock` changes, or when `.venv` is deleted.
 
@@ -122,7 +122,7 @@ model).
 Configure with `-DBUILD_TESTING=ON`, build, and run `ctest --test-dir build`.
 
 - Kernel parity tests need the GPU. `expert_parity` and `pool_test` use a synthetic fixture; `--file experts.bin` checks real blobs.
-- Server tests: `uv sync --group test`, then `.venv/bin/python -m pytest serve/tests -q`.
+- Python tests: `uv sync --group test`, then `.venv/bin/python -m pytest -q` from the repository root. `pytest.ini` names `serve/tests` and `tools`, so the server, tool, converter and migration tests run in one pass. CTest runs drivers that take a native executable as an argument.
 - Tokenizer parity: register `tokenizer_parity` with `-DBASALT_TOKENIZER_DIR=<a pack's tokenizer/ directory>`.
   `python3 tests/program/tokenizer_parity.py build/tokenizer_test DIR --hf TOKENIZER_JSON` also checks both tokenizers
   against Hugging Face's `tokenizers` (the checkpoint's own tokenizer.json).
