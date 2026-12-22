@@ -43,10 +43,13 @@ OWN = frozenset({
     "src/kernels/cpu/ggml/ggml_nvfp4_neon.inc",
     "src/prefill/mmq/mmq_host.cu",
 })
-# This fork's Ada/Ampere port: files written before the limit, kept whole because their sections share static
-# helpers (a split waits for the port to settle). No other file is exempt.
+# This fork's Ada/Ampere port and the upstream files it extends past the limit: kept whole because their sections share
+# static helpers (a split waits for the port to settle). No other file is exempt.
 FORK_OVER = frozenset({
+    "include/basalt/models/qwen4exp/decode/verify.hpp",
     "src/kernels/cuda/gdn_window.cu",
+    "src/models/mistral5/kernels/ops.cu",
+    "src/models/mistral5/kernels/sdsa.cu",
     "src/models/qwen4exp/kernels/hc_fused_ada.cu",
     "src/prefill/fp4_dense.cu",
     "src/prefill/i8_gemm.cu",

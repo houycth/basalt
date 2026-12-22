@@ -24,7 +24,7 @@ namespace basalt::kernels {
 /// ~29: both planners of a window's bus share (the device tail's staged share, the host planner's bus_by_rows) take it as the link's rate.
 constexpr double kStagedLinkGBps = 18.0;
 constexpr int kDmCap = 256;          ///< entries per window (one entry per thread of a 256-thread block)
-constexpr int kDmMixMaxT = 12;       ///< rows of a solo window the peer's GDN mixer split holds (the recurrence block keeps a register row a token)
+constexpr int kDmMixMaxT = 24;       ///< rows of a solo window the peer's GDN mixer split holds (the recurrence block keeps a register row a token)
 constexpr int kDmMaxX = 2;           ///< peer cards past the first, each with its own ring, doorbell and done word
 
 /// One ring (layer) as the route kernel publishes it to mapped memory.
@@ -222,7 +222,7 @@ size_t dec_moe_xh_bytes(int n_embd);
 bool dec_moe_peer_tile_ok();
 /// Blocks the peer kernel runs with on the current device (all co-resident); 0 when it cannot run there.  q2: the
 /// kernel for a model with Q2_0 gate/up layers.
-int dec_moe_peer_blocks(bool q2 = false, bool tile = false);
+int dec_moe_peer_blocks(bool q2 = false, bool tile = false, bool mix = false);
 /// Whether the persistent kernels cover this layer's expert formats (`up_type`: the up rows' type, -1 for gu_type's).
 /// `peer`: the peer card's kernel too (experts up to 640 wide, in 32-value steps); without it CUDA0's grouped kernels
 /// take any width they support.

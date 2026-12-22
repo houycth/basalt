@@ -110,6 +110,10 @@ class Units(unittest.TestCase):
         now[0] = 200.0
         self.assertEqual(c.seconds(), 7.5)
 
+    def test_preempt_clock_uses_high_resolution_default_clock(self):
+        c = PreemptClock()
+        self.assertIs(c.clock, time.perf_counter)
+
     def test_peaks_only_rise(self):
         pk = Peaks()
         self.assertEqual(pk.note("M", running=3, waiting=0, kv_used_tokens=None), {"running": 3, "waiting": 0})
