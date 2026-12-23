@@ -492,7 +492,7 @@ __global__ void __launch_bounds__(256) swiglu_q8_1_entries_pdl_kernel(const floa
     }
 }
 
-template<typename... KArgs, typename... Args>
+template<unsigned Threads = 256, typename... KArgs, typename... Args>
 void launch_dependent_smem(void (*kernel)(KArgs...), dim3 grid, size_t smem, cudaStream_t s, Args... args) {
 #if defined(PDL_LAUNCH)
     // without griddepcontrol the programmatic edge only adds scheduling latency
@@ -506,7 +506,7 @@ void launch_dependent_smem(void (*kernel)(KArgs...), dim3 grid, size_t smem, cud
     at[0].val.programmaticStreamSerializationAllowed = 1;
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = grid;
-    cfg.blockDim = dim3(256);
+    cfg.blockDim = dim3(Threads);
     cfg.dynamicSmemBytes = smem;
     cfg.stream = s;
     cfg.attrs = at;

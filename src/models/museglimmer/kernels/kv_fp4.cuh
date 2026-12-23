@@ -38,13 +38,14 @@ __device__ __forceinline__ uint32_t kv4_code(float v) {
 }
 
 /// An E2M1 code's value: its sign, exponent and mantissa bits land on an fp16's bits 15 and 11..9, which is the value times
-/// 2^-14.
+/// 2^-14 (the fallback below compute capability 10.0, where there is no E2M1 conversion instruction).
 __device__ __forceinline__ float kv4_value(uint32_t code) {
     return __half2float(__ushort_as_half((unsigned short) (((code & 8u) << 12) | ((code & 7u) << 9)))) * 16384.0f;
 }
 
 /// Eight channels from four code bytes (channel 2i in byte i's low nibble) and their group's scale byte, as four fp16 pairs.
 __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_code) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
     const float s = kv4_scale_value(scale_code);
     __half2 h[4];
 #pragma unroll
@@ -53,6 +54,27 @@ __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_code
         h[e] = __floats2half2_rn(kv4_value(b & 15u) * s, kv4_value(b >> 4) * s);
     }
     return *reinterpret_cast<uint4*>(h);
+#else
+    const unsigned short sh = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) scale_code, __NV_E4M3).x;
+    const unsigned sc2 = (unsigned) sh | ((unsigned) sh << 16);
+    uint4 out;
+    asm("{\n"
+        ".reg .b8 b0, b1, b2, b3;\n"
+        ".reg .b32 t0, t1, t2, t3;\n"
+        "mov.b32 {b0, b1, b2, b3}, %4;\n"
+        "cvt.rn.f16x2.e2m1x2 t0, b0;\n"
+        "cvt.rn.f16x2.e2m1x2 t1, b1;\n"
+        "cvt.rn.f16x2.e2m1x2 t2, b2;\n"
+        "cvt.rn.f16x2.e2m1x2 t3, b3;\n"
+        "mul.rn.f16x2 %0, t0, %5;\n"
+        "mul.rn.f16x2 %1, t1, %5;\n"
+        "mul.rn.f16x2 %2, t2, %5;\n"
+        "mul.rn.f16x2 %3, t3, %5;\n"
+        "}\n"
+        : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+        : "r"(codes), "r"(sc2));
+    return out;
+#endif
 }
 
 }  // namespace basalt::models::museglimmer

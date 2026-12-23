@@ -21,7 +21,7 @@ SOURCE = frozenset({".c", ".h", ".cpp", ".hpp", ".cu", ".cuh", ".inc", ".in", ".
                     ".sh", ".bat", ".cmake", ".yml", ".toml", ".jinja", ".manifest"})
 SOURCE_NAMES = frozenset({"CMakeLists.txt", "Dockerfile", "pytest.ini"})
 DATA = frozenset({".json", ".md", ".txt", ".ids", ".prof", ".tsv", ".allow", ".lock",  # documents, fixtures, lists
-                  ".svg", ".png", ".webp", ".gif", ".woff2", ".mp4", ".webm"})         # images, fonts, video
+                  ".svg", ".png", ".ico", ".webp", ".gif", ".woff2", ".mp4", ".webm"})  # images, fonts, video
 DATA_NAMES = frozenset({"LICENSE", "THIRD_PARTY_LICENSES", ".gitignore", ".gitattributes", ".dockerignore"})
 
 # Third-party code kept as its upstream wrote it. A path ending in "/" is a directory.
@@ -52,7 +52,11 @@ FORK_OVER = frozenset({
     "src/models/mistral5/kernels/sdsa.cu",
     "src/models/qwen4exp/kernels/hc_fused_ada.cu",
     "src/prefill/fp4_dense.cu",
+    "src/prefill/moe_mxfp8.cu",
+    "src/prefill/q8_gemm.cu",
     "src/prefill/i8_gemm.cu",
+    "src/models/mistral5/kernels/sdsa_parity.cpp",
+    "tools/convert/convert.py",
     "tests/models/qwen4exp/kernels/mid_chain_parity.cpp",
 })
 

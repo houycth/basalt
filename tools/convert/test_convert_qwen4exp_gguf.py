@@ -169,7 +169,7 @@ class IstaGgufTest(unittest.TestCase):
                 rounded = (np.frombuffer(bf16(x), dtype=np.uint16).astype(np.uint32) << np.uint32(16)).view(np.float32)
                 self.assertEqual(bytes(model.bytes(name)), S.q8_0(rounded))
             self.assertEqual(model.where["blk.3.indexer.k_proj.weight"][1].type_name, "BF16")
-            model._maps.clear()
+            model.close()
 
 
 @unittest.skipUnless(os.environ.get("BASALT_QWEN4_GGUF_DIR"), "set BASALT_QWEN4_GGUF_DIR to convert llama.cpp's tiny Qwen4 GGUFs")
