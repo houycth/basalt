@@ -290,11 +290,20 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::printf("skip: no GPU\n");
         return 77;
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--quick") == 0) {
+        // Small coverage set for compute-sanitizer racecheck runs (all four formats and slab path).
+        run("quick f16 sliding", 2048, 4128, 3000, 64, 0.25);
+        run("quick int8 global slab", 0, 4352, 4096, 64, 0.25, mg::KvType::I8);
+        run("quick fp8 global", 0, 4352, 4096, 64, 0.25, mg::KvType::F8);
+        run("quick nvfp4 global", 0, 4352, 4096, 64, 0.25, mg::KvType::N4);
+        std::printf("%s\n", g_failures ? "FAILED" : "all ok");
+        return g_failures ? 1 : 0;
     }
     run("sliding window 2048, ring of 4128, rows 3000..3299", 2048, 4128, 3000, 300, 0.25);
     run("global, rows 2048..2347 over every key", 0, 2048 + 300, 2048, 300, 0.25);

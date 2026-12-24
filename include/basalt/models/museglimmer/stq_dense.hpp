@@ -56,7 +56,7 @@ enum class StqPromptMode {
     Mxfp8All = 2,   ///< MXFP8 (mxf8f6f4, f32 accum) for both Attention and MLP
     Fp16Acc = 3,    ///< FP16 inputs with FP16-accumulate MMA per 128-K block folded into FP32, Attention and MLP
     I8 = 4,         ///< Ada sm_89 only: per-128-K int8 activations (s_a=amax/127) x int8 weights (s_w=1/31)
-    Fp8 = 5,        ///< Ada sm_89 only: E4M3 activations x E4M3 weights with power-of-two 128-K activation scales
+    Fp8 = 5,        ///< reserved: plain E4M3 was rejected by the MMA probe; resolves to Fp16 on Ada, MXFP8 on Blackwell
 };
 
 /// Active prompt mode (defaults to Mxfp8All; BASALT_GLIMMER_STQ_PROMPT overrides once at start).

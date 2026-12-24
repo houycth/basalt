@@ -596,8 +596,12 @@ StqPromptMode effective_mode(StqPromptMode requested) {
         case StqPromptMode::Hybrid: return mx ? StqPromptMode::Hybrid : StqPromptMode::Fp16Acc;
         case StqPromptMode::Mxfp8All: return mx ? StqPromptMode::Mxfp8All : StqPromptMode::Fp16Acc;
         case StqPromptMode::I8:
-        case StqPromptMode::Fp8:
             if (ada) return requested;
+            return mx ? StqPromptMode::Mxfp8All : StqPromptMode::Fp16;
+        case StqPromptMode::Fp8:
+            // Plain E4M3 MMA measured ~1.0x the FP16-accumulate form (below the 1.1x selection gate), so the FP8
+            // kernel is not shipped; the legal fp8 switch resolves to the baseline FP16 path on Ada and MXFP8 on
+            // Blackwell and the startup log reports the actual effective mode.
             return mx ? StqPromptMode::Mxfp8All : StqPromptMode::Fp16;
     }
     return StqPromptMode::Fp16;

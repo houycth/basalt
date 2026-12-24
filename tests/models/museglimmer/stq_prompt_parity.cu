@@ -576,10 +576,11 @@ void run_bench(const mg::StqPromptScratch& sc, cudaStream_t st) {
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    bool bench = false, mma_only = false;
+    bool bench = false, mma_only = false, profile_one = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) bench = true;
         if (std::strcmp(argv[i], "--mma-probe") == 0) mma_only = true;
+        if (std::strcmp(argv[i], "--profile-one") == 0) profile_one = true;
     }
 
     int devices = 0;
@@ -591,6 +592,7 @@ int main(int argc, char** argv) {
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0);
     cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0);
     std::printf("device sm_%d%d: requested/effective prompt modes:\n", major, minor);
+    const mg::StqPromptMode env_requested = mg::stq_prompt_mode();
     for (const mg::StqPromptMode m : {mg::StqPromptMode::Fp16, mg::StqPromptMode::Fp16Acc, mg::StqPromptMode::Hybrid,
                                      mg::StqPromptMode::Mxfp8All, mg::StqPromptMode::I8, mg::StqPromptMode::Fp8}) {
         mg::stq_set_prompt_mode(m);
@@ -620,6 +622,25 @@ int main(int argc, char** argv) {
     need_cuda(cudaMalloc(&sc_buf, sc_bytes), "malloc scratch");
     mg::StqPromptScratch sc;
     mg::stq_prompt_scratch_init(sc, sc_buf, 2048, 6656, 19968);
+    if (profile_one) {
+        HostStqMat m;
+        m.fill_random(8704, 6656, 48, 9900);
+        m.upload();
+        float *d_x = nullptr, *d_y = nullptr;
+        need_cuda(cudaMalloc(&d_x, (size_t) 2048 * 6656 * 4), "profile x");
+        need_cuda(cudaMalloc(&d_y, (size_t) 2048 * 8704 * 4), "profile y");
+        need_cuda(cudaMemset(d_x, 0x3f, (size_t) 2048 * 6656 * 4), "profile init");
+        mg::stq_set_prompt_mode(env_requested);
+        const mg::StqPromptMode eff = mg::stq_prompt_effective_mode();
+        std::printf("profile-one effective mode=%s (set BASALT_GLIMMER_STQ_PROMPT to select)\n", mg::stq_prompt_mode_name(eff));
+        for (int i = 0; i < 2; ++i) mg::stq_prompt_gemm(m.dev(), d_x, false, d_y, 8704, 2048, sc, st);
+        need_cuda(cudaStreamSynchronize(st), "profile sync");
+        cudaFree(d_x);
+        cudaFree(d_y);
+        cudaFree(sc_buf);
+        cudaStreamDestroy(st);
+        return 0;
+    }
     test_i8_fragment_mapping();
 
     // Baseline FP16->FP32 reference path.
@@ -672,7 +693,7 @@ int main(int argc, char** argv) {
     } else {
         std::printf("skip prompt [i8]: Ada INT8 needs sm_89; effective fallback is fp16\n");
     }
-    std::printf("skip prompt [fp8]: register probe puts plain E4M3 below the 1.1x FP16-accumulate gate; INT8 selected\n");
+    std::printf("skip prompt [fp8]: register probe puts plain E4M3 below the 1.1x FP16-accumulate gate; effective fallback is fp16\n");
     if (bench) {
         run_mma_probe();
         run_bench(sc, st);
