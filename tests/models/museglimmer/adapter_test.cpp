@@ -3,6 +3,7 @@
 // BASALT_MUSEGLIMMER_PACK), the pack's metadata and geometry. Cases follow PierpaoloPernici's community port.
 #include "models/museglimmer/adapter.hpp"
 #include "models/museglimmer/meta.hpp"
+#include "models/museglimmer/tuning.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
@@ -65,6 +66,23 @@ int main(int argc, char** argv) {
         check(a->finish_flags(o).has_value(), "an unknown --kv is refused");
         o.kv = "int8", o.spec = 99;
         check(a->finish_flags(o).has_value(), "--spec past the widest window is refused");
+    }
+    {
+        // O4 draft-tail decision boundaries (pure): tail-1/tail/tail+1, prompt total <= tail, unknown rows_after and a
+        // middle checkpoint read never skips.
+        using mg::tuning::draft_tail_skip_chunk;
+        const int64_t tail = 4096, n_tok = 16545;
+        const int64_t d0 = n_tok - 2048;   // distance from chunk 0's end to the prompt end
+        check(draft_tail_skip_chunk(tail, n_tok, 0, 2048, 0, n_tok), "O4 chunk far before the tail skips");
+        check(draft_tail_skip_chunk(d0 - 1, n_tok, 0, 2048, 0, n_tok), "O4 distance tail+1 skips");
+        check(!draft_tail_skip_chunk(d0, n_tok, 0, 2048, 0, n_tok), "O4 distance exactly tail does not skip");
+        check(!draft_tail_skip_chunk(d0 + 1, n_tok, 0, 2048, 0, n_tok), "O4 distance tail-1 does not skip");
+        check(!draft_tail_skip_chunk(tail, 4096, 0, 2048, 0, 4096), "O4 prompt total <= tail does not skip");
+        check(!draft_tail_skip_chunk(tail, n_tok, 0, 2048, -1, -1), "O4 unknown rows_after (-1) does not skip");
+        check(!draft_tail_skip_chunk(tail, 8192, 0, 2048, 0, 16384), "O4 middle checkpoint read does not skip");
+        check(!draft_tail_skip_chunk(tail, 16545, 12288, 4257, 0, 16545), "O4 tail chunk end at the prompt end stays");
+        check(draft_tail_skip_chunk(tail, 16545, 12288 - 2048, 2048, 0, 16545) ==
+                  ((16545 - 12288) > tail), "O4 chunk boundary crossing tail uses chunk end");
     }
     const char* env = std::getenv("BASALT_MUSEGLIMMER_PACK");
     const std::string pack = argc > 1 ? argv[1] : env ? env : "";

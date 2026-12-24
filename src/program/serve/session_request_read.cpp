@@ -396,7 +396,7 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.total_tokens = (int) (n - 1 - at);
             pr.rows_after = to - end;
             pr.more = end < n - 1;
-            if (next_block_ >= blocks_.size()) pr.rows_after = part_end - end;   // a stride does not end the part
+            if (next_block_ >= blocks_.size()) pr.rows_after = std::max<int64_t>(0, part_end - end);   // a stride does not end the part
             if (gs.next_n > 0) {
                 pr.next_tokens = ids32.data() + end;
                 pr.next_n = gs.next_n;

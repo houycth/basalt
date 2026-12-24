@@ -120,12 +120,18 @@ void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream
 
 void Session::draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s) {
     if (!ds_) return;
+    if (draft_tail_pending_reset_) draft_reset(pos);
     DraftScratch& d = x_->draft;
     upload_positions(ds_->cpos_h, d.cpos, n, pos, s);
     commit_rows(m_.drafter(), g_, *ds_, dacc, n, pos, d.dact, d.dk, d.dv, d.cpos, x_->ws, s);
 }
 
+void Session::prepare_prompt_draft_commit(int64_t pos) {
+    if (ds_ && draft_tail_pending_reset_) draft_reset(pos);
+}
+
 void Session::draft_reset(int64_t pos) {
+    draft_tail_pending_reset_ = false;
     if (!ds_) return;
     ds_->from = ds_->end = pos;
     ds_->pending = 0;

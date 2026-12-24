@@ -4,6 +4,7 @@
 // standalone kernel test). Invalid values throw with the variable and its legal values so a start fails at once.
 #pragma once
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
@@ -73,5 +74,22 @@ inline const Settings& settings() {
 
 /// Force the parse now (startup validation).
 inline void validate() { (void) settings(); }
+
+/// O4 decision for one prompt-path chunk of a request: whether the chunk ends more than `tail` rows before the known
+/// prompt end. `rows_after < 0` (unknown) never skips. When total_tokens > 0 and this read's stop is earlier than that
+/// whole prompt's end, it is a middle checkpoint read: never skip. `t0` is the chunk's first row inside the request.
+inline bool draft_tail_skip_chunk(int64_t tail, int64_t n_tokens, int64_t t0, int n, int64_t rows_after,
+                                  int64_t total_tokens) {
+    if (tail <= 0 || rows_after < 0) return false;
+    const int64_t left = n_tokens - (t0 + n);
+    if (left < 0) return false;
+    int64_t dist = left + rows_after;
+    if (total_tokens > 0) {
+        const int64_t read_stop = n_tokens + rows_after;
+        if (read_stop + 1 < total_tokens) return false;   // checkpoints before the prompt end stay baseline
+        dist = std::max(dist, total_tokens - (t0 + n));
+    }
+    return dist > tail;
+}
 
 }  // namespace basalt::models::museglimmer::tuning

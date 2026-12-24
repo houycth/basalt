@@ -1,5 +1,6 @@
 // src/models/museglimmer/session_prompt.cpp - a Muse Glimmer session's prompt: the chunks of the canonical grid.
 #include "models/museglimmer/session_internal.hpp"
+#include "models/museglimmer/tuning.hpp"
 
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/vision/video.hpp"
@@ -24,6 +25,14 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     const cudaStream_t ps = r.beside ? sh_->prompt.beside_stream() : stream_;
     if (r.beside) cudaStreamSynchronize(stream_);   // after the session's own work
     const bool pipeline = !r.beside && !r.between && split_ahead(m_.pack(), m_.cut(), m_.has_drafter());
+    const int64_t draft_tail = tuning::settings().draft_tail;
+    // O4: only a single-card exclusive read with a known distance to the prompt end can skip the drafter's taps.
+    // Concurrent (beside/between/others), split-card reads, unknown rows_after, and reads that may stop at an
+    // intermediate checkpoint (or have checkpoint spacing enabled) keep the baseline behaviour. If total_tokens is
+    // given and this read's stop is before that end, it is a middle checkpoint read: never skip.
+    const bool tail_base = draft_tail > 0 && ds_ && m_.has_drafter() && !m_.cut().split() && alone() && !r.beside &&
+                           !r.between && m_.flags().prompt_cache_every == 0;
+    int skipped_chunks = 0;
     bool staged = false;
     int windows = 0;
     for (int t0 = 0; t0 < r.n_tokens;) {
@@ -35,11 +44,21 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         if ((at + n - 1) % kChunk >= kRows) {   // the prompt path
             const int left = r.n_tokens - t0 - n;
             const int next = pipeline && !stop && left > kRows ? std::min(kChunk, left) : 0;
+            bool skip_taps = false;
+            if (tail_base && !stop &&
+                tuning::draft_tail_skip_chunk(draft_tail, r.n_tokens, t0, n, r.rows_after, r.total_tokens))
+                skip_taps = true;
             try {
                 if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, staged, next);
-                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside);
+                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, skip_taps);
                 staged = next > 0;
-                if (ds_) sh_->prompt.draft_commit(*ds_, n, at, ps, staged);
+                if (skip_taps) {
+                    draft_tail_pending_reset_ = true;
+                    ++skipped_chunks;
+                } else {
+                    prepare_prompt_draft_commit(at);
+                    sh_->prompt.draft_commit(*ds_, n, at, ps, staged);
+                }
             } catch (const std::exception& e) {
                 if (pipeline) {
                     cudaStreamSynchronize(ps);
@@ -74,6 +93,13 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         if (stop) break;
     }
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
+    if (draft_tail > 0)
+        basalt::log::info("basalt museglimmer",
+                          "draft tail: %lld rows, skipped %d prompt chunk(s) in this read (eligible=%d pos=%lld n_tokens=%d "
+                          "rows_after=%lld total_tokens=%d cache_every=%lld alone=%d)",
+                          (long long) draft_tail, skipped_chunks, tail_base ? 1 : 0, (long long) r.pos, r.n_tokens,
+                          (long long) r.rows_after, r.total_tokens, (long long) m_.flags().prompt_cache_every,
+                          alone() ? 1 : 0);
     if (m_.kv_host_vmm()) sh_->prompt.free_kv_prefetch();
     stale_ = false;
     return {};

@@ -265,6 +265,9 @@ private:
     // drafter.cpp: n rows at pos (their tap sum `dacc`) into the drafter's rings; the rings' content set to start at pos
     void draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s);
     void draft_reset(int64_t pos);
+    /// O4: a skipped prompt chunk left the rings behind; reset from/end (and clear the flag) right before a direct
+    /// PromptPath::draft_commit.
+    void prepare_prompt_draft_commit(int64_t pos);
     // [split] split_forward.cpp: the session's part of the split, a window's graphs over the cards (`key`: the window's
     // shape, or the batch's composition from view_), a prompt chunk's or a picture's rows over the cards' prompt paths
     bool split_init(std::string& err);
@@ -308,6 +311,7 @@ private:
     int history_len_ = 0;
     bk::SamplerParams sampling_;
     int head_rows_ = 0;
+    bool draft_tail_pending_reset_ = false;  // O4: skipped chunks since the last commit/reset
     std::unique_ptr<DraftState> ds_;         // with a drafter: the rings and the last block's drafts
 };
 
