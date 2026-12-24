@@ -1026,8 +1026,6 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
             }
         }
     }
-        }
-    }
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("museglimmer attn_prompt: ") + cudaGetErrorString(e));
 }
