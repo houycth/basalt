@@ -1,7 +1,9 @@
 """Salty's config changes: the text edit, what may be proposed, and the file on disk."""
 import json
 import os
+import shlex
 import stat
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -317,10 +319,10 @@ class File(unittest.TestCase):
         for n in ("Big.basalt", "Other.basalt", "Split-01.basalt", "Split-02.basalt", "notes.txt"):
             (self.dir / "a" / n).touch()
         e, a = self.editor(), str(self.dir / "a")
-        other, split = os.path.join(a, "Other.basalt"), os.path.join(a, "Split-01.basalt")
-        self.assertEqual(e.view(settings_view(str(self.path), []))["packs"], [other, split])
+        packs = [os.path.join(a, "Other.basalt"), os.path.join(a, "Split-01.basalt")]
+        self.assertEqual(e.view(settings_view(str(self.path), []))["packs"], packs)
         # a name alone finds the one pack it can mean; not for a caller who may not save, who learns nothing about the disk
-        self.assertEqual(e.propose("new", {"model": "other"}, True)["changes"][0]["to"], other)
+        self.assertEqual(e.propose("new", {"model": "other"}, True)["changes"][0]["to"], packs[0])
         self.assertEqual(e.propose("new", {"model": "other"}, False)["changes"][0]["to"], "other")
 
     def test_a_model_file_that_is_not_there(self):
@@ -403,8 +405,7 @@ class File(unittest.TestCase):
                                       {"kind": "own", "key": "temperature", "names": ["Small.basalt"]}])
 
     def test_save_keeps_the_file_and_a_backup(self):
-        if os.name != "nt":
-            os.chmod(self.path, 0o640)
+        os.chmod(self.path, 0o640)
         raw = b"\xef\xbb\xbf" + TEXT.encode()
         self.path.write_bytes(raw)
         e = self.editor()
@@ -413,7 +414,7 @@ class File(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), raw.replace(b"32768", b"65536"))
         prev = self.dir / "basalt_config.prev.json"
         self.assertEqual(prev.read_bytes(), raw)
-        if os.name != "nt":
+        if os.name == "posix":                            # Windows chmod keeps only the read-only bit, so the mode is not its own
             for f in (self.path, prev):
                 self.assertEqual(stat.S_IMODE(os.stat(f).st_mode), 0o640)
         self.assertEqual(sorted(os.listdir(self.dir)), ["basalt_config.json", "basalt_config.prev.json"])
@@ -502,8 +503,8 @@ class File(unittest.TestCase):
             e.propose("m", {"max-context": "lots"}, True)
         with self.assertRaisesRegex(ValueError, "leave out"):
             e.propose("m", {"kv": None}, True)
-        quoted = '--alias "my model"' if os.name == "nt" else "--alias 'my model'"
-        self.assertEqual(e.propose("m", {"alias": "my model"}, True)["add"], quoted)
+        self.assertEqual(e.propose("m", {"alias": "my model"}, True)["add"],
+                         (subprocess.list2cmdline if os.name == "nt" else shlex.join)(["--alias", "my model"]))
         for target, changes, remove in (("new", {"model": "x"}, False), ("m", None, True)):
             with self.assertRaisesRegex(ValueError, "without a config file"):
                 e.propose(target, changes, True, remove)

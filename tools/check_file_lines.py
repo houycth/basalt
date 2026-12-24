@@ -48,6 +48,7 @@ OWN = frozenset({
 FORK_OVER = frozenset({
     "include/basalt/models/qwen4exp/decode/verify.hpp",
     "src/kernels/cuda/gdn_window.cu",
+    "src/models/museglimmer/kernels/attn_prompt.cu",
     "src/models/mistral5/kernels/ops.cu",
     "src/models/mistral5/kernels/sdsa.cu",
     "src/models/qwen4exp/kernels/hc_fused_ada.cu",

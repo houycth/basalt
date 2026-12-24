@@ -16,7 +16,7 @@ const Kernel& nvfp4();
 const Kernel& nvfp4_swiglu();
 /// NVFP4 windows at every width: more rows a warp, the slices planned with nvfp4 / nvfp4_swiglu.
 const Kernel& nvfp4_wide(int nt);
-const Kernel& nvfp4_swiglu_wide(int nt);
+const Kernel& nvfp4_swiglu_wide(int nt, int64_t rows, int64_t K);
 /// NVFP4 windows below compute capability 9.0 (no tensor copies): the planning kernels' block shapes at every width.
 const Kernel& nvfp4_narrow(int nt);
 const Kernel& nvfp4_swiglu_narrow(int nt);
