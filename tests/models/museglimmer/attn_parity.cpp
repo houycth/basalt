@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace mg = basalt::models::museglimmer;
@@ -21,8 +22,8 @@ namespace mg = basalt::models::museglimmer;
 namespace {
 
 int g_failures = 0;
-void check(bool ok, const char* what) {
-    std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
+void check(bool ok, const std::string& what) {
+    std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
     if (!ok) ++g_failures;
 }
 
@@ -51,23 +52,71 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
     // Leave different amounts of padding between K and V cells to catch a copy using the other plane's stride.
     const int64_t ks = cell_bytes + (decode ? 16 : 0), vs = cell_bytes + (decode ? 32 : 0);
     // Keep the values actually stored in the cache for the double reference.
-    auto pack = [&](std::vector<float>& x, int64_t stride) {
-        std::vector<uint8_t> cache((size_t) (cap * stride));
+    const auto e4m3_val = [](int b) -> double {
+        const int s = (b >> 7) & 1, e = (b >> 3) & 15, m = b & 7;
+        if (e == 15 && m == 7) return 0.0;
+        const double mag = e == 0 ? std::ldexp(m / 8.0, -6) : std::ldexp(1.0 + m / 8.0, e - 7);
+        return s ? -mag : mag;
+    };
+    const auto quant_e4m3 = [&](double v) -> int {
+        const double av = std::fabs(v);
+        int best = 0;
+        double bd = 1e30;
+        for (int code = 0; code < 128; ++code) {
+            const double x = e4m3_val(code);
+            if (x > 16.0) continue;
+            const double d = std::fabs(x - av);
+            if (d < bd) {
+                bd = d;
+                best = code;
+            }
+        }
+        return best | (v < 0.0 ? 0x80 : 0);
+    };
+    const double e2m1[8] = {0, 0.5, 1, 1.5, 2, 3, 4, 6};
+    const auto pack = [&](std::vector<float>& x, int64_t stride) {
+        std::vector<uint8_t> cache((size_t) (cap * stride), 0);
         for (int64_t p = std::max<int64_t>(0, keys - cap); p < keys; ++p) {
             auto* cell = cache.data() + (p % cap) * stride;
-            for (int i = 0; i < KV * HD; ++i) {
-                float& value = x[(size_t) (p * KV * HD + i)];
-                if (type == mg::KvType::F16) {
-                    const __half v = __float2half_rn(value);
+            if (type == mg::KvType::F16) {
+                for (int i = 0; i < KV * HD; ++i) {
+                    const __half v = __float2half_rn(x[(size_t) (p * KV * HD + i)]);
                     std::memcpy(cell + i * 2, &v, 2);
-                } else {
+                    x[(size_t) (p * KV * HD + i)] = (float) __half2float(v);
+                }
+            } else if (type == mg::KvType::I8) {
+                for (int i = 0; i < KV * HD; ++i) {
                     const int group = i / mg::kKvGroup;
                     const float scale = (4 + group) / 128.f;
                     const __half sc = __float2half_rn(scale);
-                    if (i % mg::kKvGroup == 0) std::memcpy(cell + KV * HD + group * 2, &sc, 2);
-                    const int code = std::clamp((int) std::round(value / scale), -127, 127);
+                    if (i % mg::kKvGroup == 0 && i < KV * HD)
+                        std::memcpy(cell + KV * HD + group * 2, &sc, 2);
+                    const int code = std::clamp((int) std::round(x[(size_t) (p * KV * HD + i)] / scale), -127, 127);
                     cell[i] = (uint8_t) code;
-                    value = (float) code * scale;
+                    x[(size_t) (p * KV * HD + i)] = (float) code * scale;
+                }
+            } else if (type == mg::KvType::F8) {
+                for (int i = 0; i < KV * HD; ++i) {
+                    const int code = quant_e4m3(x[(size_t) (p * KV * HD + i)]);
+                    cell[i] = (uint8_t) code;
+                    x[(size_t) (p * KV * HD + i)] = (float) e4m3_val(code);
+                }
+            } else {   // N4: [n_kv][HD/2] codes, then [n_kv][HD/16] E4M3 scales per 16 channels
+                constexpr int kRowB = HD / 2, kScaleAt = KV * kRowB, kScPerHead = HD / 16;
+                for (int kh = 0; kh < KV; ++kh)
+                    for (int g = 0; g < kScPerHead; ++g) {
+                        const int sc_code = ((5 + (int) ((p + kh * 3 + g * 5) % 3)) << 3);
+                        cell[kScaleAt + kh * kScPerHead + g] = (uint8_t) sc_code;
+                    }
+                for (int i = 0; i < KV * HD; ++i) {
+                    const int kh = i / HD, c = i % HD, g = c / 16;
+                    const int sc_code = cell[kScaleAt + kh * kScPerHead + g];
+                    const double sc = e4m3_val(sc_code);
+                    const int nib = (int) ((p * 13 + i * 7 + kh * 5) & 15);
+                    uint8_t& byte = cell[kh * kRowB + c / 2];
+                    if (c & 1) byte = (uint8_t) ((byte & 0x0f) | (nib << 4));
+                    else byte = (uint8_t) ((byte & 0xf0) | nib);
+                    x[(size_t) (p * KV * HD + i)] = (float) ((nib & 8 ? -1.0 : 1.0) * e2m1[nib & 7] * sc);
                 }
             }
         }
@@ -130,27 +179,59 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
         ck(cudaFree(scratch));
         ck(cudaFree(dp));
     };
-    std::vector<float> out(q.size()), again(q.size());
-    attend(rows, out.data());
+    std::vector<float> out(q.size()), again(q.size()), pipe(q.size());
+    if (!decode) {
+        mg::attn_prompt_ada_pipe_override(0);
+        attend(rows, out.data());
+        mg::attn_prompt_ada_pipe_override(1);
+        attend(rows, pipe.data());
+        check(std::memcmp(out.data(), pipe.data(), q.size() * sizeof(float)) == 0,
+              std::string(name) + ": Ada pipelined double-buffer matches single-buffer bitwise");
+    } else {
+        mg::attn_prompt_ada_pipe_override(-1);
+        attend(rows, out.data());
+    }
     attend(rows, again.data());
     void *sk = nullptr, *sv = nullptr;
-    if (!decode && type == mg::KvType::I8) {
-        const size_t bytes = (size_t)cap * KV * HD * sizeof(__half);
+    if (!decode) {
+        const size_t cell16 = (size_t) KV * HD * sizeof(__half);
+        const size_t bytes = (size_t) cap * cell16;
         ck(cudaMalloc(&sk, bytes));
         ck(cudaMalloc(&sv, bytes));
         a.stage_k = sk;
         a.stage_v = sv;
-        a.stage_bytes = bytes;
-        attend(rows, again.data());
-        check(std::memcmp(out.data(), again.data(), q.size() * sizeof(float)) == 0,
-              "INT8 prompt with expanded planes matches inline bits");
-        a.stage_bytes = (size_t)std::min(cap, keys) * KV * HD * sizeof(__half) - 1;
-        attend(rows, again.data());
-        check(std::memcmp(out.data(), again.data(), q.size() * sizeof(float)) == 0,
-              "undersized planes fall back to inline");
-        a.stage_bytes = bytes;
-        attend(rows, out.data());
-        attend(rows, again.data());
+        mg::attn_prompt_ada_pipe_override(-1);
+        for (int pm = 0; pm <= 1; ++pm) {
+            mg::attn_prompt_ada_pipe_override(pm);
+            a.stage_state = nullptr;
+            a.stage_state_bytes = 0;
+            a.stage_bytes = bytes;
+            attend(rows, again.data());
+            check(std::memcmp(out.data(), again.data(), q.size() * sizeof(float)) == 0,
+                  std::string(name) + ": staged fp16 planes match inline bits (pipe=" + std::to_string(pm) + ")");
+            a.stage_bytes = (size_t) std::min(cap, keys) * cell16 - 1;
+            attend(rows, again.data());
+            check(std::memcmp(out.data(), again.data(), q.size() * sizeof(float)) == 0,
+                  std::string(name) + ": undersized planes fall back to inline (pipe=" + std::to_string(pm) + ")");
+            if (type == mg::KvType::I8 && window == 0 && std::min<int64_t>(cap, pos0 + rows) == pos0 + rows) {
+                // Host-VMM slab path: stage 64 cells per slab and continue m/l state across key_begin/key_end.
+                float* dstate = nullptr;
+                const size_t state_bytes = (size_t) rows * H * 4 * 2 * sizeof(float);
+                ck(cudaMalloc(&dstate, state_bytes));
+                ck(cudaMemset(dstate, 0, state_bytes));
+                a.stage_bytes = 64 * cell16;
+                a.stage_state = dstate;
+                a.stage_state_bytes = state_bytes;
+                attend(rows, again.data());
+                check(std::memcmp(out.data(), again.data(), q.size() * sizeof(float)) == 0,
+                      std::string(name) + ": INT8 slabbed key_begin/key_end continuation matches inline bits (pipe=" +
+                          std::to_string(pm) + ")");
+                a.stage_state = nullptr;
+                a.stage_state_bytes = 0;
+                ck(cudaFree(dstate));
+            }
+        }
+        mg::attn_prompt_ada_pipe_override(-1);
     }
     // Check every seventh row and the last. The prompt rounds its queries to fp16.
     // Decode keeps the residual as a second term, so compare against the full query.
@@ -225,6 +306,12 @@ int main() {
     run("int8 decode, one and two tiles in the same group", 0, 1088, 1017, 63, 0.25, mg::KvType::I8, true);
     run("int8 decode, across 4096 keys", 0, 4160, 4089, 16, 0.25, mg::KvType::I8, true);
     run("int8 decode, unequal strides across ring wrap", 2048, 4128, 4120, 16, 0.25, mg::KvType::I8, true);
+    run("fp8, global, pos0 4096 rows 160", 0, 4352, 4096, 160, 0.25, mg::KvType::F8);
+    run("fp8, global, both sides of a tile boundary", 0, 128, 29, 68, 0.25, mg::KvType::F8);
+    run("fp8, sliding window, ring wrap", 2048, 4128, 4093, 99, 0.25, mg::KvType::F8);
+    run("nvfp4, global, pos0 4096 rows 160", 0, 4352, 4096, 160, 0.25, mg::KvType::N4);
+    run("nvfp4, global, both sides of a tile boundary", 0, 128, 29, 68, 0.25, mg::KvType::N4);
+    run("nvfp4, sliding window, ring wrap", 2048, 4128, 4093, 99, 0.25, mg::KvType::N4);
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

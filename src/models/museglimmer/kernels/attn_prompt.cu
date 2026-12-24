@@ -11,6 +11,7 @@
 // base 2 (the hardware's ex2); a row's output is multiplied by sigmoid of its gate as it is stored.
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "../tuning.hpp"
 #include "kv_fp4.cuh"
 
 #include <cuda.h>
@@ -19,6 +20,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -27,6 +29,12 @@ namespace basalt::models::museglimmer {
 namespace {
 
 namespace bk = basalt::kernels;
+std::atomic<int> g_ada_pipe_override{-1};   // test/debug override: -1 environment, 0 off, 1 on
+
+bool ada_pipe_enabled() {
+    const int o = g_ada_pipe_override.load(std::memory_order_acquire);
+    return o >= 0 ? o != 0 : tuning::settings().attn_ada_pipe;
+}
 constexpr int HD = kHeadDim;
 constexpr float kLog2e = 1.4426950408889634f;
 
@@ -88,6 +96,21 @@ __device__ __forceinline__ void tma2(void* dst, const void* map, int c0, int c1,
                  " [%0], [%1, {%2, %3}], [%4];\n" ::"r"(su32(dst)),
                  "l"(map), "r"(c0), "r"(c1), "r"(su32(b))
                  : "memory");
+}
+
+__device__ __forceinline__ void cp_async_cg_16(void* dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(su32(dst)), "l"(src));
+}
+__device__ __forceinline__ void cp_async_ca_4(void* dst, const void* src) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(su32(dst)), "l"(src));
+}
+__device__ __forceinline__ void cp_async_ca_8(void* dst, const void* src) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(su32(dst)), "l"(src));
+}
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
 }
 
 // A tensor map as a kernel argument (as fp4_dense.cu: the bytes at the alignment the hardware needs)
@@ -751,6 +774,359 @@ __global__ void __launch_bounds__(256) attn_prompt_ada_kernel(const PromptArgs a
 #endif
 }
 
+template <int KF, int kKeys>
+struct AdaPipeCfg {
+    static constexpr bool kDirect = KF == (int) KvType::F16;
+    static constexpr int kF16Stage = 2 * kKeys * HD * 2;   // one fp16 K+V tile
+    static constexpr int kRowB = KF == (int) KvType::N4 ? HD / 2 : HD;
+    static constexpr int kScaleB = KF == (int) KvType::I8 ? 4 : KF == (int) KvType::N4 ? 8 : 0;
+    static constexpr int kRawScaleB = (2 * kKeys * kRowB + 2 * kKeys * kScaleB + 15) / 16 * 16;
+    static constexpr size_t smem() {
+        return kDirect ? (size_t) 2 * kF16Stage : (size_t) kF16Stage + 2 * kRawScaleB;
+    }
+};
+
+// O3 Ada pipelined attention: same block grid, row mapping, tile order and per-row arithmetic as attn_prompt_ada_kernel
+// (bitwise identical), but tile i+1 is prefetched with cp.async while tile i computes. FP16 caches double-buffer the
+// fp16 tile directly (2 x 24 KiB at kKeys=48). Quantized caches (I8/F8/N4) prefetch the raw rows into one of two raw
+// stages, then all threads decode after the wait into the single fp16 compute stage; the decode writes exactly the
+// bits the old inline decode produced. The flag BASALT_GLIMMER_ATTN_ADA_PIPE selects this kernel.
+template <int KF, int kKeys>
+__global__ void __launch_bounds__(256) attn_prompt_ada_pipe_kernel(const PromptArgs a, int rows, int P) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    (void) a; (void) rows; (void) P;
+    __trap();   // the TMA form runs on this card
+#else
+    using C = AdaPipeCfg<KF, kKeys>;
+    constexpr int KS = HD / 16, NT = HD / 8, NK = kKeys / 8;
+    extern __shared__ __align__(16) uint8_t sm[];
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const LayerShape sh = a.sh;
+    const int G = sh.n_head / sh.n_kv, W = sh.window;
+    const int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5, g = lane >> 2, t = lane & 3;
+    const int n_kv = sh.n_kv, h = blockIdx.x % n_kv, jblk = blockIdx.x / n_kv;
+    const int first = jblk * P;
+    if (first >= rows) return;
+    const int last = min(rows - 1, first + P - 1);
+    const int Pb = last - first + 1;
+    const int nrows_b = Pb * G;
+    const int active = min(kConsumers, (nrows_b + 15) / 16);
+    const bool slabs = a.key_end > a.key_begin;
+    const int begin = slabs ? a.key_begin : 0;
+    const int kmax = (int) a.pos0 + last, kmin = W > 0 ? max(0, (int) a.pos0 + first - W + 1) : 0;
+    if (slabs && kmax < begin) return;
+    const int t0 = (slabs ? begin : kmin) / kKeys, t1 = (slabs ? min(kmax, a.key_end - 1) : kmax) / kKeys;
+    const int64_t cap = a.kv.cap;
+    const bool ring = !slabs && cap < a.pos0 + rows;
+    const int64_t cells_n = slabs ? (int64_t) a.key_end : ring ? cap : a.pos0 + rows;
+    const int64_t cellb = kv_cell_bytes((KvType) KF, n_kv, HD);
+    const int64_t ks = a.kv.cs ? a.kv.cs : cellb, vs = a.kv.vcs ? a.kv.vcs : cellb;
+    const uint8_t* kbase = static_cast<const uint8_t*>(a.kv.k);
+    const uint8_t* vbase = static_cast<const uint8_t*>(a.kv.v);
+    const bool cwarp = wp < active;
+    int rlo[2] = {0, 0}, rhi[2] = {0, 0}, rrow[2] = {last, last}, rhead[2] = {h * G, h * G};
+    bool rok[2] = {false, false};
+    unsigned qf[KS][4];
+#pragma unroll
+    for (int ks_i = 0; ks_i < KS; ++ks_i)
+#pragma unroll
+        for (int r = 0; r < 4; ++r) qf[ks_i][r] = 0u;
+    if (cwarp) {
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const int rr = wp * 16 + g + 8 * e;
+            rok[e] = rr < nrows_b;
+            rrow[e] = rok[e] ? first + rr % Pb : last;
+            rhead[e] = h * G + (rok[e] ? rr / Pb : 0);
+            const int p = (int) a.pos0 + rrow[e];
+            rhi[e] = p;
+            rlo[e] = W > 0 ? p - W + 1 : 0;
+        }
+#pragma unroll
+        for (int ks_i = 0; ks_i < KS; ++ks_i)
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int e = r & 1, d = ks_i * 16 + 2 * t + (r >> 1) * 8;
+                const float2 v = *reinterpret_cast<const float2*>(a.q + ((size_t) rrow[e] * sh.n_head + rhead[e]) * HD + d);
+                qf[ks_i][r] = h2(v.x, v.y);
+            }
+    }
+    float o[NT][4];
+#pragma unroll
+    for (int i = 0; i < NT; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
+    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
+    if (slabs && begin > 0 && cwarp) {
+#pragma unroll
+        for (int e = 0; e < 2; ++e)
+            if (rok[e] && rhi[e] >= begin) {
+                const size_t row = (size_t) rrow[e] * sh.n_head + rhead[e];
+                const float2 ml = *reinterpret_cast<const float2*>(a.state + (row * 4 + t) * 2);
+                m[e] = ml.x, l[e] = ml.y;
+#pragma unroll
+                for (int dt = 0; dt < NT; ++dt) {
+                    const float2 v = *reinterpret_cast<const float2*>(a.out + row * HD + dt * 8 + 2 * t);
+                    o[dt][2 * e] = v.x, o[dt][2 * e + 1] = v.y;
+                }
+            }
+    }
+    const auto qk = [&](const __half* Kp, float (&s)[NK][4]) {
+#pragma unroll
+        for (int kb = 0; kb < kKeys / 16; ++kb)
+#pragma unroll
+            for (int ks_i = 0; ks_i < KS; ++ks_i) {
+                unsigned b0, b1, b2, b3;
+                ldsm4(b0, b1, b2, b3,
+                      Kp + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 4) << 3), ks_i * 16 + ((lane >> 3) & 1) * 8));
+                mma(s[2 * kb], qf[ks_i], b0, b1);
+                mma(s[2 * kb + 1], qf[ks_i], b2, b3);
+            }
+    };
+    const auto soft_pv = [&](int tile, const float (&s)[NK][4], const __half* Vp) {
+        float p[2][NK][2];
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            float v[NK][2], mx = -INFINITY;
+#pragma unroll
+            for (int nt = 0; nt < NK; ++nt)
+#pragma unroll
+                for (int c = 0; c < 2; ++c) v[nt][c] = s[nt][2 * e + c] * kLog2e;
+            if (tile * kKeys + kKeys - 1 > (int) a.pos0 + first || (W > 0 && tile * kKeys < kmax - W + 1)) {
+#pragma unroll
+                for (int nt = 0; nt < NK; ++nt)
+#pragma unroll
+                    for (int c = 0; c < 2; ++c) {
+                        const int key = tile * kKeys + nt * 8 + 2 * t + c;
+                        if (key < rlo[e] || key > rhi[e]) v[nt][c] = -INFINITY;
+                    }
+            }
+#pragma unroll
+            for (int nt = 0; nt < NK; ++nt)
+#pragma unroll
+                for (int c = 0; c < 2; ++c) mx = fmaxf(mx, v[nt][c]);
+            mx = qmax(mx);
+            const float mn = fmaxf(m[e], mx);
+            const float corr = mn == -INFINITY ? 1.f : ex2(m[e] - mn);
+            float sum = 0.f;
+#pragma unroll
+            for (int nt = 0; nt < NK; ++nt)
+#pragma unroll
+                for (int c = 0; c < 2; ++c) {
+                    p[e][nt][c] = v[nt][c] == -INFINITY ? 0.f : ex2(v[nt][c] - mn);
+                    sum += p[e][nt][c];
+                }
+            l[e] = l[e] * corr + sum;
+            m[e] = mn;
+#pragma unroll
+            for (int dt = 0; dt < NT; ++dt) {
+                o[dt][2 * e] *= corr;
+                o[dt][2 * e + 1] *= corr;
+            }
+        }
+#pragma unroll
+        for (int kb = 0; kb < kKeys / 16; ++kb) {
+            const unsigned pa[4] = {h2(p[0][2 * kb][0], p[0][2 * kb][1]), h2(p[1][2 * kb][0], p[1][2 * kb][1]),
+                                    h2(p[0][2 * kb + 1][0], p[0][2 * kb + 1][1]), h2(p[1][2 * kb + 1][0], p[1][2 * kb + 1][1])};
+#pragma unroll
+            for (int dt = 0; dt < NT; dt += 2) {
+                unsigned b0, b1, b2, b3;
+                ldsm4t(b0, b1, b2, b3, Vp + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, dt * 8 + (lane >> 4) * 8));
+                mma(o[dt], pa, b0, b1);
+                mma(o[dt + 1], pa, b2, b3);
+            }
+        }
+    };
+
+    const auto tile_ok = [&](int tile, int rr) {
+        const int64_t key = (int64_t) tile * kKeys + rr;
+        return slabs ? (key >= begin && key < a.key_end) : (ring || key < cells_n);
+    };
+    const auto tile_cell = [&](int tile, int rr) -> int64_t {
+        const int64_t key = (int64_t) tile * kKeys + rr;
+        return slabs ? key - begin : key % cap;
+    };
+
+    if constexpr (C::kDirect) {
+        const auto prefetch = [&](int tile, int stage) {
+            __half* Kp = reinterpret_cast<__half*>(sm + (size_t) stage * C::kF16Stage);
+            __half* Vp = Kp + kKeys * HD;
+            constexpr int per_row = HD / 8, n = 2 * kKeys * per_row;
+            for (int i = tid; i < n; i += 256) {
+                const int isv = i >= kKeys * per_row, rem = isv ? i - kKeys * per_row : i;
+                const int rr = rem / per_row, c = rem - rr * per_row;
+                __half* dst = (isv ? Vp : Kp) + sw<kKeys>(rr, 8 * c);
+                if (tile_ok(tile, rr)) {
+                    const int64_t cell = tile_cell(tile, rr);
+                    const uint8_t* src = (isv ? vbase : kbase) + cell * (isv ? vs : ks) + (int64_t) h * HD * 2 + 16 * c;
+                    cp_async_cg_16(dst, src);
+                } else {
+                    *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+                }
+            }
+            cp_async_commit();
+        };
+        if (t0 <= t1) {
+            prefetch(t0, 0);
+            cp_async_wait<0>();
+            __syncthreads();
+        }
+        int stage = 0;
+        for (int tile = t0; tile <= t1; ++tile) {
+            if (tile + 1 <= t1) prefetch(tile + 1, stage ^ 1);
+            const __half* Kp = reinterpret_cast<const __half*>(sm + (size_t) stage * C::kF16Stage);
+            const __half* Vp = Kp + kKeys * HD;
+            if (cwarp) {
+                float s[NK][4] = {};
+                qk(Kp, s);
+                soft_pv(tile, s, Vp);
+            }
+            if (tile + 1 <= t1) cp_async_wait<0>();
+            __syncthreads();
+            stage ^= 1;
+        }
+    } else {
+        constexpr int kRowB = C::kRowB, kScaleB = C::kScaleB;
+        const auto raw_stage_at = [&](int stage) { return sm + C::kF16Stage + (size_t) stage * C::kRawScaleB; };
+        const auto prefetch_raw = [&](int tile, int stage) {
+            uint8_t* raw = raw_stage_at(stage);
+            uint8_t* kc = raw;
+            uint8_t* vc = raw + kKeys * kRowB;
+            uint8_t* ksc = raw + 2 * kKeys * kRowB;
+            uint8_t* vsc = ksc + kKeys * kScaleB;
+            constexpr int cpr = kRowB / 16, ncode = 2 * kKeys * cpr;
+            for (int i = tid; i < ncode; i += 256) {
+                const int isv = i >= kKeys * cpr, rem = isv ? i - kKeys * cpr : i;
+                const int rr = rem / cpr, ch = rem - rr * cpr;
+                uint8_t* dst = (isv ? vc : kc) + (size_t) rr * kRowB + 16 * ch;
+                if (tile_ok(tile, rr)) {
+                    const int64_t cell = tile_cell(tile, rr);
+                    const uint8_t* src = (isv ? vbase : kbase) + cell * (isv ? vs : ks) + (int64_t) h * kRowB + 16 * ch;
+                    cp_async_cg_16(dst, src);
+                } else {
+                    *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+                }
+            }
+            if constexpr (kScaleB > 0) {
+                constexpr int nsc = 2 * kKeys;
+                for (int i = tid; i < nsc; i += 256) {
+                    const int isv = i >= kKeys, rr = isv ? i - kKeys : i;
+                    uint8_t* dst = (isv ? vsc : ksc) + (size_t) rr * kScaleB;
+                    if (tile_ok(tile, rr)) {
+                        const int64_t cell = tile_cell(tile, rr);
+                        const int64_t at = (int64_t) n_kv * kRowB + (int64_t) h * kScaleB;
+                        const uint8_t* src = (isv ? vbase : kbase) + cell * (isv ? vs : ks) + at;
+                        if constexpr (kScaleB == 4) cp_async_ca_4(dst, src);
+                        else cp_async_ca_8(dst, src);
+                    } else {
+                        if constexpr (kScaleB == 4) *reinterpret_cast<uint32_t*>(dst) = 0u;
+                        else *reinterpret_cast<uint2*>(dst) = make_uint2(0u, 0u);
+                    }
+                }
+            }
+            cp_async_commit();
+        };
+        const auto decode_raw = [&](int stage) {
+            const uint8_t* raw = raw_stage_at(stage);
+            const uint8_t* kc = raw;
+            const uint8_t* vc = raw + kKeys * kRowB;
+            const uint8_t* ksc = raw + 2 * kKeys * kRowB;
+            const uint8_t* vsc = ksc + kKeys * kScaleB;
+            __half* Kt = reinterpret_cast<__half*>(sm);
+            __half* Vt = Kt + kKeys * HD;
+            constexpr int per_row = HD / 8, n = 2 * kKeys * per_row;
+            for (int i = tid; i < n; i += 256) {
+                const int isv = i >= kKeys * per_row, rem = isv ? i - kKeys * per_row : i;
+                const int rr = rem / per_row, c = rem - rr * per_row;
+                const uint8_t* codes = (isv ? vc : kc) + (size_t) rr * kRowB;
+                const uint8_t* scales = (isv ? vsc : ksc) + (size_t) rr * kScaleB;
+                uint4 out;
+                if constexpr (KF == (int) KvType::N4) {
+                    out = kv4_decode8(*reinterpret_cast<const uint32_t*>(codes + 4 * c), scales[c / 2]);
+                } else if constexpr (KF == (int) KvType::F8) {
+                    const uint2 w2 = *reinterpret_cast<const uint2*>(codes + 8 * c);
+                    const __half2 a0 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.x & 0xffffu), __NV_E4M3));
+                    const __half2 a1 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.x >> 16), __NV_E4M3));
+                    const __half2 a2 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.y & 0xffffu), __NV_E4M3));
+                    const __half2 a3 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.y >> 16), __NV_E4M3));
+                    out = make_uint4(*reinterpret_cast<const unsigned*>(&a0), *reinterpret_cast<const unsigned*>(&a1),
+                                     *reinterpret_cast<const unsigned*>(&a2), *reinterpret_cast<const unsigned*>(&a3));
+                } else {
+                    const uint2 w2 = *reinterpret_cast<const uint2*>(codes + 8 * c);
+                    const __half* scp = reinterpret_cast<const __half*>(scales);
+                    const __half sc = scp[(8 * c) / kKvGroup];
+                    const __half2 sc2 = __half2(sc, sc), bias = __half2(__ushort_as_half(0x6480), __ushort_as_half(0x6480));
+                    const unsigned u0 = w2.x ^ 0x80808080u, u1 = w2.y ^ 0x80808080u;
+                    unsigned q[4];
+                    q[0] = __byte_perm(u0, 0x64646464u, 0x5140);
+                    q[1] = __byte_perm(u0, 0x64646464u, 0x7362);
+                    q[2] = __byte_perm(u1, 0x64646464u, 0x5140);
+                    q[3] = __byte_perm(u1, 0x64646464u, 0x7362);
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const __half2 v = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&q[k]), bias), sc2);
+                        q[k] = *reinterpret_cast<const unsigned*>(&v);
+                    }
+                    out = make_uint4(q[0], q[1], q[2], q[3]);
+                }
+                *reinterpret_cast<uint4*>((isv ? Vt : Kt) + sw<kKeys>(rr, 8 * c)) = out;
+            }
+        };
+        if (t0 <= t1) {
+            prefetch_raw(t0, 0);
+            cp_async_wait<0>();
+            __syncthreads();
+            decode_raw(0);
+            __syncthreads();
+        }
+        int raw_stage = 0;
+        for (int tile = t0; tile <= t1; ++tile) {
+            if (tile + 1 <= t1) prefetch_raw(tile + 1, raw_stage ^ 1);
+            const __half* Kp = reinterpret_cast<const __half*>(sm);
+            const __half* Vp = Kp + kKeys * HD;
+            if (cwarp) {
+                float s[NK][4] = {};
+                qk(Kp, s);
+                soft_pv(tile, s, Vp);
+            }
+            __syncthreads();   // every consumer is done with the fp16 stage before the next decode overwrites it
+            if (tile + 1 <= t1) {
+                cp_async_wait<0>();
+                __syncthreads();
+                decode_raw(raw_stage ^ 1);
+                __syncthreads();
+            }
+            raw_stage ^= 1;
+        }
+    }
+
+    if (cwarp) {
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const float L = qsum(l[e]);   // the shuffle is warp-wide, including rows done in a prior slab
+            if (!rok[e] || (slabs && rhi[e] < begin)) continue;
+            float* out = a.out + ((size_t) rrow[e] * sh.n_head + rhead[e]) * HD + 2 * t;
+            if (slabs && rhi[e] >= a.key_end) {
+                const size_t row = (size_t) rrow[e] * sh.n_head + rhead[e];
+                *reinterpret_cast<float2*>(a.state + (row * 4 + t) * 2) = make_float2(m[e], l[e]);
+#pragma unroll
+                for (int dt = 0; dt < NT; ++dt)
+                    *reinterpret_cast<float2*>(out + dt * 8) = make_float2(o[dt][2 * e], o[dt][2 * e + 1]);
+                continue;
+            }
+            const float inv = 1.f / L;
+            const float* gt = a.gate + (size_t) rrow[e] * a.ld_gate + (size_t) rhead[e] * HD + 2 * t;
+#pragma unroll
+            for (int dt = 0; dt < NT; ++dt) {
+                const float2 gv = *reinterpret_cast<const float2*>(gt + dt * 8);
+                *reinterpret_cast<float2*>(out + dt * 8) =
+                    make_float2(o[dt][2 * e] * inv * (1.0f / (1.0f + expf(-gv.x))),
+                                o[dt][2 * e + 1] * inv * (1.0f / (1.0f + expf(-gv.y))));
+            }
+        }
+    }
+#endif
+}
+
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
                               const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle,
                               CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
@@ -853,6 +1229,14 @@ template <int KF, int kKeys>
 void launch_ada(PromptArgs a, int rows, int G, cudaStream_t st) {
     const int P = std::max(1, (16 * kConsumers) / G);
     const dim3 grid((unsigned) (a.sh.n_kv * ((rows + P - 1) / P)));
+    if (ada_pipe_enabled()) {
+        using C = AdaPipeCfg<KF, kKeys>;
+        static_assert(C::smem() <= 99 * 1024, "the Ada pipelined attention fits one block an SM");
+        const auto kernel = attn_prompt_ada_pipe_kernel<KF, kKeys>;
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::smem());
+        bk::launch_pdl(kernel, grid, dim3(256), C::smem(), st, a, rows, P);
+        return;
+    }
     const size_t smem = (size_t) 2 * kKeys * HD * 2;
     const auto kernel = attn_prompt_ada_kernel<KF, kKeys>;
     bk::launch_pdl(kernel, grid, dim3(256), smem, st, a, rows, P);
@@ -979,6 +1363,8 @@ bool try_launch_raw_staged(const AttnPrompt& p, PromptArgs a, int rows, int G, c
 }
 
 }  // namespace
+
+void attn_prompt_ada_pipe_override(int mode) { g_ada_pipe_override.store(mode, std::memory_order_release); }
 
 void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     if (rows <= 0) return;

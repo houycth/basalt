@@ -216,6 +216,9 @@ struct AttnPrompt {
     bool host_vmm = false;              ///< global KV backed in host NUMA VMM (gates raw staging)
 };
 void attn_prompt(const AttnPrompt& a, int rows, void* stream);
+/// Testing hook for the Ada cp.async double-buffer switch: -1 follows BASALT_GLIMMER_ATTN_ADA_PIPE, 0 forces the
+/// single-buffer kernel, 1 forces the pipelined kernel. Not an environment read.
+void attn_prompt_ada_pipe_override(int mode);
 
 // ---- glue -------------------------------------------------------------------------------------------------------------
 
