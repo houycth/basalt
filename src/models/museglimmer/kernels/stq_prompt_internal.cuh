@@ -11,17 +11,18 @@
 
 namespace basalt::models::museglimmer::stq_detail {
 
-/// The block-scaled mxf8f6f4 prompt kernels need compute capability 12.0 (Blackwell).  Below it the prompt path runs the
-/// FP16->FP32 kernels (the same trellis weights, decoded against the same slabs, with higher activation precision).
+/// The block-scaled mxf8f6f4 prompt kernels need Blackwell compute capability 12.0 (12.x; checked as major and minor).
+/// Below it the prompt path runs the FP16-based kernels (the same trellis weights, decoded against the same slabs).
 inline bool stq_mxfp8_available() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
-    int major = 0;
-    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+    int major = 0, minor = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
         cudaGetLastError();
         return false;
     }
-    return major >= 12;
+    return major == 12 && minor <= 1;
 }
 
 /// Configures dynamic shared memory attributes for MXFP8 prompt kernels on the current device (before graph capture).

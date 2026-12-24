@@ -83,6 +83,8 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
             stq_.max_f = (int64_t) F;
             stq_.hi_in = c.base ? reinterpret_cast<uint16_t*>(c.base + qp_at) : nullptr;
             stq_.hi_down = c.base ? reinterpret_cast<uint16_t*>(c.base + qp_at + hi_down_off) : nullptr;
+            stq_.i8_in = c.base ? reinterpret_cast<int8_t*>(c.base + qp_at) : nullptr;
+            stq_.i8_down = c.base ? reinterpret_cast<int8_t*>(c.base + qp_at + hi_down_off) : nullptr;
             stq_.attn_pool_bytes = qp_bytes;
             stq_.mlp_pool_bytes = attn_pool_bytes;
             stq_.inv_in = c.take<float>(2u * C * (size_t) (max_e / 128));

@@ -70,6 +70,8 @@ void carve_prompt(Carve& c, StqPromptScratch& s, int rows, int64_t max_e, int64_
     uint8_t* pool = c.take<uint8_t>(pool_bytes);
     s.hi_in = pool ? reinterpret_cast<uint16_t*>(pool) : nullptr;
     s.hi_down = pool ? reinterpret_cast<uint16_t*>(pool + hi_down_off) : nullptr;
+    s.i8_in = pool ? reinterpret_cast<int8_t*>(pool) : nullptr;
+    s.i8_down = pool ? reinterpret_cast<int8_t*>(pool + hi_down_off) : nullptr;
     s.attn_pool_bytes = pool_bytes;
     s.mlp_pool_bytes = pool_bytes;
     s.inv_in = c.take<float>(2u * (size_t) rows * (size_t) (max_e / kHad));

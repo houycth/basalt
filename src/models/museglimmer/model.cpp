@@ -5,6 +5,7 @@
 
 #include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/prompt.hpp"
+#include "models/museglimmer/tuning.hpp"
 
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
@@ -351,6 +352,11 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
 }
 
 model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>&) {
+    try {
+        tuning::validate();
+    } catch (const std::exception& e) {
+        return {model::Status::Error, std::string("museglimmer: ") + e.what()};
+    }
     if (req.paths.empty()) return {model::Status::Error, "museglimmer: no model path"};
     std::string err;
     const std::string& path = req.paths.front();
@@ -358,6 +364,23 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     flags_ = req;
     cudaGetDevice(&device_);
     load_dev_ = device_;
+    {
+        int major = 0, minor = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device_);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device_);
+        const tuning::Settings& ts = tuning::settings();
+        const StqPromptMode requested = stq_prompt_mode();
+        const StqPromptMode effective = stq_prompt_effective_mode();
+        const char* attn_path =
+            (major == 8 && minor == 9)
+                ? (ts.attn_ada_pipe ? "ada cp.async double-buffer" : "ada synchronous single-buffer")
+                : (major == 12 && minor <= 1 ? "blackwell TMA mbarrier" : "fallback fp16 tensor-core");
+        basalt::log::info("basalt museglimmer",
+                          "experiments: prompt requested %s -> effective %s (sm_%d%d); attention path %s (BASALT_GLIMMER_ATTN_ADA_PIPE=%d); "
+                          "draft tail %lld rows (%s)",
+                          stq_prompt_mode_name(requested), stq_prompt_mode_name(effective), major, minor, attn_path,
+                          ts.attn_ada_pipe ? 1 : 0, (long long) ts.draft_tail, ts.draft_tail > 0 ? "enabled" : "off");
+    }
     kv_ = kv_type_of(req.kv);
     kv_host_vmm_ = req.kv_host_vmm && core::vmm::host_granularity() > 0;
     if (req.kv_host_vmm && !kv_host_vmm_)

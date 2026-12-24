@@ -1,0 +1,77 @@
+// src/models/museglimmer/tuning.hpp - Muse Glimmer's experiment switches, read once from the process environment.
+//
+// The switches default to the pre-optimization behaviour and are read once (as the model starts, or lazily by a
+// standalone kernel test). Invalid values throw with the variable and its legal values so a start fails at once.
+#pragma once
+
+#include <cerrno>
+#include <cstdint>
+#include <cstdlib>
+#include <limits>
+#include <stdexcept>
+#include <string>
+
+namespace basalt::models::museglimmer::tuning {
+
+enum class PromptChoice : int { Default = 0, Fp16 = 1, Fp16Acc = 2, I8 = 3, Fp8 = 4 };
+
+struct Settings {
+    PromptChoice prompt = PromptChoice::Default;   ///< BASALT_GLIMMER_STQ_PROMPT (unset: legacy default Mxfp8All)
+    bool prompt_set = false;
+    bool attn_ada_pipe = false;                    ///< BASALT_GLIMMER_ATTN_ADA_PIPE=0|1
+    int64_t draft_tail = 0;                        ///< BASALT_GLIMMER_DRAFT_TAIL=<rows> (0: off)
+};
+
+inline const char* env_text(const char* name) { return std::getenv(name); }
+
+inline int64_t parse_nonneg_int(const char* name, const char* raw) {
+    const std::string s = raw ? raw : "";
+    if (s.empty() || s.size() > 18)
+        throw std::invalid_argument(std::string(name) + "='" + s + "': expected a non-negative integer (e.g. 0 or 4096)");
+    int64_t v = 0;
+    for (const char c : s) {
+        if (c < '0' || c > '9')
+            throw std::invalid_argument(std::string(name) + "='" + s + "': expected a non-negative integer (e.g. 0 or 4096)");
+        v = v * 10 + (c - '0');
+    }
+    if (v < 0 || v > std::numeric_limits<int>::max())
+        throw std::invalid_argument(std::string(name) + "='" + s + "': value outside 0.." +
+                                    std::to_string(std::numeric_limits<int>::max()));
+    return v;
+}
+
+inline Settings parse_settings() {
+    Settings s;
+    if (const char* p = env_text("BASALT_GLIMMER_STQ_PROMPT")) {
+        s.prompt_set = true;
+        const std::string v = p;
+        if (v == "fp16") s.prompt = PromptChoice::Fp16;
+        else if (v == "fp16acc") s.prompt = PromptChoice::Fp16Acc;
+        else if (v == "i8") s.prompt = PromptChoice::I8;
+        else if (v == "fp8") s.prompt = PromptChoice::Fp8;
+        else
+            throw std::invalid_argument("BASALT_GLIMMER_STQ_PROMPT='" + v +
+                                        "': expected one of fp16, fp16acc, i8, fp8");
+    }
+    if (const char* a = env_text("BASALT_GLIMMER_ATTN_ADA_PIPE")) {
+        const std::string v = a;
+        if (v == "0") s.attn_ada_pipe = false;
+        else if (v == "1") s.attn_ada_pipe = true;
+        else
+            throw std::invalid_argument("BASALT_GLIMMER_ATTN_ADA_PIPE='" + v + "': expected 0 or 1");
+    }
+    if (const char* d = env_text("BASALT_GLIMMER_DRAFT_TAIL"))
+        s.draft_tail = parse_nonneg_int("BASALT_GLIMMER_DRAFT_TAIL", d);
+    return s;
+}
+
+/// The process settings, parsed once (function-local static; thread-safe initialization).
+inline const Settings& settings() {
+    static const Settings s = parse_settings();
+    return s;
+}
+
+/// Force the parse now (startup validation).
+inline void validate() { (void) settings(); }
+
+}  // namespace basalt::models::museglimmer::tuning

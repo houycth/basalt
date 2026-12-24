@@ -280,8 +280,156 @@ void test_prompt_mlp(const mg::StqPromptScratch& sc, cudaStream_t st, mg::StqPro
     cudaFree(d_y);
 }
 
+// ---- Register-resident MMA throughput probe (O1 selection evidence) -------------------------------------------------
+// Measures the raw issue rate of the four MMA forms on the current card, with no shared memory or global traffic in the
+// inner loop, so the winner is a property of the tensor pipe rather than of a GEMM's feeding code.
+
+constexpr int kProbeChains = 8;
+constexpr int kProbeWarps = 8;
+constexpr int kProbeThreads = kProbeWarps * 32;
+constexpr int kProbeIters = 1024;
+constexpr int kProbeReps = 32;
+
+__device__ __forceinline__ void probe_f16_f32(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                              uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void probe_f16_f16(uint32_t (&d)[2], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                              uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+                 : "+r"(d[0]), "+r"(d[1])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void probe_fp8(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                          uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    (void) d; (void) a0; (void) a1; (void) a2; (void) a3; (void) b0; (void) b1;
+    __trap();
+#endif
+}
+__device__ __forceinline__ void probe_i8(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                         uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+template <int KIND>
+__global__ void __launch_bounds__(kProbeThreads) mma_probe_kernel(float* out, unsigned long long iters) {
+    const uint32_t a0 = 0x38383838u, a1 = 0x38383838u, a2 = 0x38383838u, a3 = 0x38383838u;
+    const uint32_t b0 = 0x08080808u, b1 = 0x08080808u;
+    if constexpr (KIND == 0) {
+        float c[kProbeChains][4] = {};
+        for (unsigned long long it = 0; it < iters; ++it)
+#pragma unroll
+            for (int k = 0; k < kProbeChains; ++k) probe_f16_f32(c[k], a0, a1, a2, a3, b0, b1);
+        float sum = 0.f;
+#pragma unroll
+        for (int k = 0; k < kProbeChains; ++k) sum += c[k][0] + c[k][1] + c[k][2] + c[k][3];
+        out[(size_t) blockIdx.x * blockDim.x + threadIdx.x] = sum;
+    } else if constexpr (KIND == 1) {
+        uint32_t c[kProbeChains][2] = {};
+        for (unsigned long long it = 0; it < iters; ++it)
+#pragma unroll
+            for (int k = 0; k < kProbeChains; ++k) probe_f16_f16(c[k], a0, a1, a2, a3, b0, b1);
+        uint32_t sum = 0;
+#pragma unroll
+        for (int k = 0; k < kProbeChains; ++k) sum += c[k][0] + c[k][1];
+        out[(size_t) blockIdx.x * blockDim.x + threadIdx.x] = (float) (sum & 0xffffu);
+    } else if constexpr (KIND == 2) {
+        float c[kProbeChains][4] = {};
+        for (unsigned long long it = 0; it < iters; ++it)
+#pragma unroll
+            for (int k = 0; k < kProbeChains; ++k) probe_fp8(c[k], a0, a1, a2, a3, b0, b1);
+        float sum = 0.f;
+#pragma unroll
+        for (int k = 0; k < kProbeChains; ++k) sum += c[k][0] + c[k][1] + c[k][2] + c[k][3];
+        out[(size_t) blockIdx.x * blockDim.x + threadIdx.x] = sum;
+    } else {
+        int c[kProbeChains][4] = {};
+        for (unsigned long long it = 0; it < iters; ++it)
+#pragma unroll
+            for (int k = 0; k < kProbeChains; ++k) probe_i8(c[k], a0, a1, a2, a3, b0, b1);
+        int sum = 0;
+#pragma unroll
+        for (int k = 0; k < kProbeChains; ++k) sum += c[k][0] + c[k][1] + c[k][2] + c[k][3];
+        out[(size_t) blockIdx.x * blockDim.x + threadIdx.x] = (float) sum;
+    }
+}
+
+void run_mma_probe() {
+    int dev = 0, sms = 1;
+    need_cuda(cudaGetDevice(&dev), "probe device");
+    need_cuda(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev), "probe sms");
+    int major = 0, minor = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    std::printf("\n=== MMA throughput probe (register-resident, sm_%d%d, %d SMs) ===\n", major, minor, sms);
+    const int max_blocks = sms * 8;
+    float* out = nullptr;
+    need_cuda(cudaMalloc(&out, (size_t) max_blocks * kProbeThreads * sizeof(float)), "probe out");
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    need_cuda(cudaEventCreate(&e0), "probe e0");
+    need_cuda(cudaEventCreate(&e1), "probe e1");
+    struct Kind {
+        const char* name;
+        int kind;
+        double flop;
+    };
+    const Kind kinds[] = {
+        {"m16n8k16 f32.f16.f16.f32", 0, 2.0 * 16 * 8 * 16},
+        {"m16n8k16 f16.f16.f16.f16", 1, 2.0 * 16 * 8 * 16},
+        {"m16n8k32 f32.e4m3.e4m3.f32", 2, 2.0 * 16 * 8 * 32},
+        {"m16n8k32 s32.s8.s8.s32", 3, 2.0 * 16 * 8 * 32},
+    };
+    for (const Kind& kd : kinds) {
+        if (kd.kind == 2 && (major < 8 || (major == 8 && minor < 9))) {
+            std::printf("MMA PEAK %-28s: skipped (needs sm_89+)\n", kd.name);
+            continue;
+        }
+        double best = 0.0;
+        int best_per_sm = 0;
+        for (int per_sm : {1, 2, 4, 8}) {
+            const int blocks = sms * per_sm;
+            auto launch = [&] {
+                if (kd.kind == 0) mma_probe_kernel<0><<<blocks, kProbeThreads>>>(out, kProbeIters);
+                else if (kd.kind == 1) mma_probe_kernel<1><<<blocks, kProbeThreads>>>(out, kProbeIters);
+                else if (kd.kind == 2) mma_probe_kernel<2><<<blocks, kProbeThreads>>>(out, kProbeIters);
+                else mma_probe_kernel<3><<<blocks, kProbeThreads>>>(out, kProbeIters);
+            };
+            for (int w = 0; w < 3; ++w) launch();
+            need_cuda(cudaDeviceSynchronize(), "probe warmup");
+            need_cuda(cudaEventRecord(e0), "probe record0");
+            for (int r = 0; r < kProbeReps; ++r) launch();
+            need_cuda(cudaEventRecord(e1), "probe record1");
+            need_cuda(cudaEventSynchronize(e1), "probe sync");
+            float ms = 0.f;
+            need_cuda(cudaEventElapsedTime(&ms, e0, e1), "probe elapsed");
+            const double mma_ops = (double) blocks * kProbeWarps * kProbeChains * (double) kProbeIters * kProbeReps;
+            const double tflops = mma_ops * kd.flop / ((double) ms * 1e-3) / 1e12;
+            if (tflops > best) {
+                best = tflops;
+                best_per_sm = per_sm;
+            }
+        }
+        std::printf("MMA PEAK %-28s: %7.1f TFLOPS (best at %d blocks/SM)\n", kd.name, best, best_per_sm);
+    }
+    need_cuda(cudaEventDestroy(e0), "probe destroy e0");
+    need_cuda(cudaEventDestroy(e1), "probe destroy e1");
+    need_cuda(cudaFree(out), "probe free");
+}
+
 void run_bench(const mg::StqPromptScratch& sc, cudaStream_t st) {
-    std::printf("\n=== Dense STQ PAIR1 Prompt GEMM Microbenchmark (FP16->FP32 vs FP16->FP16 vs MXFP8 mxf8f6f4) ===\n");
+    std::printf("\n=== Dense STQ PAIR1 Prompt GEMM Microbenchmark (actual effective modes on this GPU) ===\n");
     struct Case {
         const char* name;
         int64_t rows, K;
@@ -293,8 +441,26 @@ void run_bench(const mg::StqPromptScratch& sc, cudaStream_t st) {
         {"ffn_down  6656x19968", 6656, 19968},
     };
     const int Ms[] = {64, 512, 2048};
-    const mg::StqPromptMode modes[] = {mg::StqPromptMode::Fp16, mg::StqPromptMode::Hybrid, mg::StqPromptMode::Mxfp8All};
-    const char* mnames[] = {"fp16->f32", "fp16->f16", "mxfp8    "};
+    struct ModeEntry {
+        mg::StqPromptMode requested;
+        const char* label;
+    };
+    const ModeEntry all_modes[] = {
+        {mg::StqPromptMode::Fp16, "fp16->f32"},
+        {mg::StqPromptMode::Fp16Acc, "fp16->f16"},
+        {mg::StqPromptMode::Mxfp8All, "mxfp8"},
+    };
+    std::vector<ModeEntry> modes;
+    const mg::StqPromptMode prev_mode = mg::stq_prompt_mode();
+    for (const ModeEntry& e : all_modes) {
+        mg::stq_set_prompt_mode(e.requested);
+        if (mg::stq_prompt_effective_mode() == e.requested) {
+            modes.push_back(e);
+        } else {
+            std::printf("skip benchmark [%s]: requested -> effective %s on this GPU\n", e.label,
+                        mg::stq_prompt_mode_name(mg::stq_prompt_effective_mode()));
+        }
+    }
     float *d_x = nullptr, *d_y = nullptr;
     need_cuda(cudaMalloc(&d_x, (size_t) 2048 * 19968 * 4), "bench x");
     need_cuda(cudaMalloc(&d_y, (size_t) 2048 * 19968 * 4), "bench y");
@@ -303,7 +469,6 @@ void run_bench(const mg::StqPromptScratch& sc, cudaStream_t st) {
     need_cuda(cudaEventCreate(&e0), "e0");
     need_cuda(cudaEventCreate(&e1), "e1");
 
-    const mg::StqPromptMode prev_mode = mg::stq_prompt_mode();
     for (const Case& c : cases) {
         HostStqMat m;
         m.fill_random(c.rows, c.K, 48, 9900);
@@ -311,8 +476,8 @@ void run_bench(const mg::StqPromptScratch& sc, cudaStream_t st) {
         std::printf("\n%s (n=48 / 3.0 bpw):\n", c.name);
         for (int M : Ms) {
             std::printf("  M=%4d:", M);
-            for (int mi = 0; mi < 3; ++mi) {
-                mg::stq_set_prompt_mode(modes[mi]);
+            for (const ModeEntry& me : modes) {
+                mg::stq_set_prompt_mode(me.requested);
                 for (int w = 0; w < 3; ++w) mg::stq_prompt_gemm(m.dev(), d_x, false, d_y, c.rows, M, sc, st);
                 need_cuda(cudaStreamSynchronize(st), "warm");
                 constexpr int kIter = 10;
@@ -324,7 +489,7 @@ void run_bench(const mg::StqPromptScratch& sc, cudaStream_t st) {
                 need_cuda(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
                 const double avg_ms = (double) ms / kIter;
                 const double tflops = 2.0 * (double) M * (double) c.rows * (double) c.K / (avg_ms * 1e9);
-                std::printf("  [%s %6.3f ms (%5.1f TF/s)]", mnames[mi], avg_ms, tflops);
+                std::printf("  [%s %6.3f ms (%5.1f TF/s)]", me.label, avg_ms, tflops);
             }
             std::printf("\n");
         }
@@ -339,14 +504,40 @@ void run_bench(const mg::StqPromptScratch& sc, cudaStream_t st) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool bench = false;
-    for (int i = 1; i < argc; ++i)
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    bool bench = false, mma_only = false;
+    for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) bench = true;
+        if (std::strcmp(argv[i], "--mma-probe") == 0) mma_only = true;
+    }
 
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::printf("skip: no CUDA device\n");
         return 77;
+    }
+    int major = 0, minor = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0);
+    std::printf("device sm_%d%d: requested/effective prompt modes:\n", major, minor);
+    for (const mg::StqPromptMode m : {mg::StqPromptMode::Fp16, mg::StqPromptMode::Fp16Acc, mg::StqPromptMode::Hybrid,
+                                     mg::StqPromptMode::Mxfp8All, mg::StqPromptMode::I8, mg::StqPromptMode::Fp8}) {
+        mg::stq_set_prompt_mode(m);
+        const mg::StqPromptMode e = mg::stq_prompt_effective_mode();
+        std::printf("  %-8s -> %-8s%s\n", mg::stq_prompt_mode_name(m), mg::stq_prompt_mode_name(e),
+                    e == m ? "" : " (capability fallback)");
+    }
+    const auto effective_of = [](mg::StqPromptMode m) {
+        mg::stq_set_prompt_mode(m);
+        return mg::stq_prompt_effective_mode();
+    };
+    const bool mxfp8_ok = effective_of(mg::StqPromptMode::Mxfp8All) == mg::StqPromptMode::Mxfp8All;
+    const bool hybrid_ok = effective_of(mg::StqPromptMode::Hybrid) == mg::StqPromptMode::Hybrid;
+    const bool i8_ok = effective_of(mg::StqPromptMode::I8) == mg::StqPromptMode::I8;
+    const bool fp8_ok = effective_of(mg::StqPromptMode::Fp8) == mg::StqPromptMode::Fp8;
+    if (mma_only) {
+        run_mma_probe();
+        return g_failures ? 1 : 0;
     }
 
     mg::stq_dense_prepare_device();
@@ -359,14 +550,61 @@ int main(int argc, char** argv) {
     mg::StqPromptScratch sc;
     mg::stq_prompt_scratch_init(sc, sc_buf, 2048, 6656, 19968);
 
+    // Baseline FP16->FP32 reference path.
     test_all_rates(sc, st, mg::StqPromptMode::Fp16, "fp16->f32", 1e-3);
-    test_all_rates(sc, st, mg::StqPromptMode::Hybrid, "fp16->f16", 2e-3);
-    test_all_rates(sc, st, mg::StqPromptMode::Mxfp8All, "mxfp8", 0.06);
-    test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Hybrid, "fp16->f16", 2e-3);
-    test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Mxfp8All, "mxfp8", 0.06);
+    // O2: explicit FP16-accumulate path on every card (also the Ada fallback of Hybrid/Mxfp8All).
+    test_all_rates(sc, st, mg::StqPromptMode::Fp16Acc, "fp16->f16", 2e-3);
+    // Fallback assertions for MXFP8-dependent requested modes.
+    if (!hybrid_ok) {
+        check(effective_of(mg::StqPromptMode::Hybrid) == mg::StqPromptMode::Fp16Acc, "Hybrid without MXFP8 resolves to Fp16Acc");
+        std::printf("skip prompt [hybrid]: MXFP8 needs sm_12.x; effective fallback is fp16acc (tested above)\n");
+    } else {
+        test_all_rates(sc, st, mg::StqPromptMode::Hybrid, "hybrid-attn-fp16acc", 2e-3);
+    }
+    if (!mxfp8_ok) {
+        check(effective_of(mg::StqPromptMode::Mxfp8All) == mg::StqPromptMode::Fp16Acc, "Mxfp8All without MXFP8 resolves to Fp16Acc");
+        std::printf("skip prompt [mxfp8]: MXFP8 needs sm_12.x; effective fallback is fp16acc (tested above)\n");
+    } else {
+        test_all_rates(sc, st, mg::StqPromptMode::Mxfp8All, "mxfp8", 0.06);
+    }
+
+    test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Fp16, "fp16->f32", 1e-3);
+    test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Fp16Acc, "fp16->f16", 2e-3);
+    if (hybrid_ok) {
+        test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Hybrid, "hybrid", 2e-3);
+    } else {
+        test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Hybrid, "hybrid-fallback->fp16acc", 2e-3);
+    }
+    if (mxfp8_ok) {
+        test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Mxfp8All, "mxfp8", 0.06);
+    } else {
+        std::printf("skip prompt [mxfp8] row & chunk-split invariance: MXFP8 needs sm_12.x; fp16acc invariance tested above\n");
+    }
+
     test_prompt_mlp(sc, st, mg::StqPromptMode::Fp16, "fp16", 1.5e-3);
-    test_prompt_mlp(sc, st, mg::StqPromptMode::Hybrid, "hybrid-mxfp8", 0.08);
-    if (bench) run_bench(sc, st);
+    test_prompt_mlp(sc, st, mg::StqPromptMode::Fp16Acc, "fp16acc", 2e-3);
+    if (mxfp8_ok) {
+        test_prompt_mlp(sc, st, mg::StqPromptMode::Mxfp8All, "mxfp8", 0.08);
+    } else {
+        std::printf("skip MLP [mxfp8]: MXFP8 needs sm_12.x; fp16acc MLP tested above\n");
+        test_prompt_mlp(sc, st, mg::StqPromptMode::Hybrid, "hybrid-fallback->fp16acc", 2e-3);
+    }
+    if (hybrid_ok) test_prompt_mlp(sc, st, mg::StqPromptMode::Hybrid, "hybrid-mxfp8", 0.08);
+
+    if (i8_ok) {
+        std::printf("skip prompt [i8]: Ada INT8 switch is wired but the INT8 kernel lands in the next commit\n");
+    } else if (effective_of(mg::StqPromptMode::I8) == mg::StqPromptMode::Mxfp8All) {
+        std::printf("skip prompt [i8]: Ada INT8 needs sm_89; Blackwell keeps MXFP8\n");
+    } else {
+        std::printf("skip prompt [i8]: Ada INT8 needs sm_89; effective fallback is fp16\n");
+    }
+    if (!fp8_ok) {
+        std::printf("skip prompt [fp8]: plain E4M3 MMA probe selectable only on sm_89 and not implemented by default\n");
+    }
+    if (bench) {
+        run_mma_probe();
+        run_bench(sc, st);
+    }
 
     cudaFree(sc_buf);
     cudaStreamDestroy(st);

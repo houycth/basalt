@@ -4,6 +4,7 @@
 //   - Fused FP32 RMS norm + gate/up Hadamard-128 + FP16 block scaling (Fp16 path).
 //   - Row-invariant across M, chunk splits, and multi-GPU splits with zero persistent weight dequantization buffer.
 #include "basalt/models/museglimmer/stq_dense.hpp"
+#include "../tuning.hpp"
 #include "stq_prompt_internal.cuh"
 
 #include "basalt/kernels/pdl.hpp"
@@ -14,6 +15,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 
@@ -28,7 +30,46 @@ void check_cuda(const char* what) {
         throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
 }
 
-std::atomic<int> g_prompt_mode{static_cast<int>(StqPromptMode::Mxfp8All)};
+// Requested mode (-1: legacy default, resolved per device as Mxfp8All on Blackwell and Fp16 elsewhere, so an unset
+// environment keeps the baseline behaviour on every card).
+std::atomic<int> g_prompt_mode{-1};
+std::once_flag g_prompt_env_once;
+
+void apply_prompt_env() {
+    const tuning::Settings& s = tuning::settings();
+    if (!s.prompt_set) return;
+    StqPromptMode m = StqPromptMode::Mxfp8All;
+    switch (s.prompt) {
+        case tuning::PromptChoice::Fp16: m = StqPromptMode::Fp16; break;
+        case tuning::PromptChoice::Fp16Acc: m = StqPromptMode::Fp16Acc; break;
+        case tuning::PromptChoice::I8: m = StqPromptMode::I8; break;
+        case tuning::PromptChoice::Fp8: m = StqPromptMode::Fp8; break;
+        case tuning::PromptChoice::Default: break;
+    }
+    g_prompt_mode.store((int) m, std::memory_order_release);
+}
+
+struct DeviceCc {
+    int major = -1, minor = -1;
+};
+
+DeviceCc current_cc() {
+    DeviceCc cc;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        cudaGetLastError();
+        return cc;
+    }
+    if (cudaDeviceGetAttribute(&cc.major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&cc.minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+        cudaGetLastError();
+        cc.major = cc.minor = -1;
+    }
+    return cc;
+}
+
+bool blackwell_mxfp8(const DeviceCc& cc) { return cc.major == 12 && cc.minor <= 1; }
+bool ada_sm89(const DeviceCc& cc) { return cc.major == 8 && cc.minor == 9; }
 
 // ---- FP32 RMS norm (same 1024-thread reduction order as glue.cu's ffn_end) -------------------------------------------
 
@@ -485,7 +526,7 @@ PromptGemmArgs make_prompt_args(const StqDenseMat& m0, const StqDenseMat* m1, co
 void run_swiglu_strips_fp16(const StqDenseMat& gate, const StqDenseMat& up, const void* x, bool x_bf16,
                             const float* norm_w, float eps, int M, float* y_f32, uint16_t* act_h,
                             const uint16_t* down_suh, __half* down_hi, float* down_inv,
-                            const StqPromptScratch& sc, cudaStream_t st) {
+                            const StqPromptScratch& sc, cudaStream_t st, bool acc_f16) {
     __half* hi_in = reinterpret_cast<__half*>(sc.hi_in);
     if (norm_w) {
         bk::launch_pdl(stq_prompt_norm_fp16_in_kernel, dim3((unsigned) M), dim3(kNormThreads), 0, st,
@@ -497,19 +538,22 @@ void run_swiglu_strips_fp16(const StqDenseMat& gate, const StqDenseMat& up, cons
                        x, x_bf16, gate.suh, up.suh, hi_in, sc.inv_in, (int) gate.K, M);
         check_cuda("stq_prompt_in_gu");
     }
+    const auto launch_gemm = [&](const PromptGemmArgs& a) {
+        if (acc_f16) launch_prompt_gemm_t<true>(a, st);
+        else launch_prompt_gemm_t<false>(a, st);
+    };
     const int F = (int) gate.rows;
     for (int f0 = 0; f0 < F; f0 += StqPromptScratch::kStripRows) {
         const int strip = std::min(StqPromptScratch::kStripRows, F - f0);
         float* ug = sc.u_gu;
         float* uu = sc.u_gu + (size_t) M * (size_t) strip;
         if (gate.rate_n == up.rate_n) {
-            launch_prompt_gemm_t<false>(make_prompt_args(gate, &up, hi_in, sc.inv_in, sc.u_gu, strip, M, f0, strip), st);
+            launch_gemm(make_prompt_args(gate, &up, hi_in, sc.inv_in, sc.u_gu, strip, M, f0, strip));
         } else {
-            launch_prompt_gemm_t<false>(make_prompt_args(gate, nullptr, hi_in, sc.inv_in, ug, strip, M, f0, strip), st);
-            launch_prompt_gemm_t<false>(make_prompt_args(up, nullptr, hi_in + (size_t) M * (size_t) gate.K,
-                                                         sc.inv_in + (size_t) M * (size_t) (gate.K / kHad), uu, strip, M,
-                                                         f0, strip),
-                                        st);
+            launch_gemm(make_prompt_args(gate, nullptr, hi_in, sc.inv_in, ug, strip, M, f0, strip));
+            launch_gemm(make_prompt_args(up, nullptr, hi_in + (size_t) M * (size_t) gate.K,
+                                         sc.inv_in + (size_t) M * (size_t) (gate.K / kHad), uu, strip, M,
+                                         f0, strip));
         }
         bk::launch_pdl(stq_prompt_swiglu_strip_kernel, dim3((unsigned) (strip / kHad), (unsigned) M), dim3(kHad), 0,
                        st, ug, uu, gate.svh, up.svh, f0, strip, F, M, y_f32, act_h, down_suh, down_hi, down_inv);
@@ -520,19 +564,60 @@ void run_swiglu_strips_fp16(const StqDenseMat& gate, const StqDenseMat& up, cons
 }  // namespace
 
 StqPromptMode stq_prompt_mode() {
-    return static_cast<StqPromptMode>(g_prompt_mode.load(std::memory_order_acquire));
+    std::call_once(g_prompt_env_once, apply_prompt_env);
+    int v = g_prompt_mode.load(std::memory_order_acquire);
+    if (v < 0) v = blackwell_mxfp8(current_cc()) ? (int) StqPromptMode::Mxfp8All : (int) StqPromptMode::Fp16;
+    return static_cast<StqPromptMode>(v);
 }
 
-void stq_set_prompt_mode(StqPromptMode mode) { g_prompt_mode.store((int) mode, std::memory_order_release); }
+const char* stq_prompt_mode_name(StqPromptMode mode) {
+    switch (mode) {
+        case StqPromptMode::Hybrid: return "hybrid";
+        case StqPromptMode::Fp16: return "fp16";
+        case StqPromptMode::Mxfp8All: return "mxfp8";
+        case StqPromptMode::Fp16Acc: return "fp16acc";
+        case StqPromptMode::I8: return "i8";
+        case StqPromptMode::Fp8: return "fp8";
+    }
+    return "unknown";
+}
 
 namespace {
-// The requested mode, with the MXFP8 modes falling back to the FP16->FP32 path on cards without the block-scaled
-// mxf8f6f4 mma (compute capability below 12.0).
-StqPromptMode effective_prompt_mode() {
-    const StqPromptMode mode = stq_prompt_mode();
-    return mode != StqPromptMode::Fp16 && !stq_mxfp8_available() ? StqPromptMode::Fp16 : mode;
+// The requested mode, with unavailable modes falling back by capability. MXFP8 block-scaled MMA needs Blackwell
+// (sm_120/121); without it Hybrid and Mxfp8All fall back to Fp16Acc (attention's FP16->FP16 block accum, and the
+// closest MLP fallback). The Ada INT8/FP8 paths run only on exact sm_89; Blackwell keeps MXFP8 and other cards fall
+// back to Fp16.
+StqPromptMode effective_mode(StqPromptMode requested) {
+    const DeviceCc cc = current_cc();
+    const bool mx = blackwell_mxfp8(cc), ada = ada_sm89(cc);
+    switch (requested) {
+        case StqPromptMode::Fp16: return StqPromptMode::Fp16;
+        case StqPromptMode::Fp16Acc: return StqPromptMode::Fp16Acc;
+        case StqPromptMode::Hybrid: return mx ? StqPromptMode::Hybrid : StqPromptMode::Fp16Acc;
+        case StqPromptMode::Mxfp8All: return mx ? StqPromptMode::Mxfp8All : StqPromptMode::Fp16Acc;
+        case StqPromptMode::I8:
+        case StqPromptMode::Fp8:
+            if (ada) return requested;
+            return mx ? StqPromptMode::Mxfp8All : StqPromptMode::Fp16;
+    }
+    return StqPromptMode::Fp16;
 }
+
+StqPromptMode effective_prompt_mode() { return effective_mode(stq_prompt_mode()); }
 }  // namespace
+
+StqPromptMode stq_prompt_effective_mode() { return effective_prompt_mode(); }
+
+void stq_prompt_env_validate() {
+    tuning::validate();
+    std::call_once(g_prompt_env_once, apply_prompt_env);
+}
+
+void stq_set_prompt_mode(StqPromptMode mode) {
+    tuning::validate();
+    std::call_once(g_prompt_env_once, apply_prompt_env);
+    g_prompt_mode.store((int) mode, std::memory_order_release);
+}
 
 void stq_rms_norm_f32(const float* x, const float* w, float eps, int rows, int width, float* out, void* stream) {
     if (rows <= 0) return;
@@ -553,6 +638,8 @@ void stq_prompt_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y,
         stq_prompt_mxfp8_gemm(m, x, x_bf16, y, ld_y, M, sc, st);
         return;
     }
+    if (mode == StqPromptMode::I8 || mode == StqPromptMode::Fp8)
+        throw std::runtime_error("museglimmer stq_prompt: INT8/FP8 prompt path not built");
     const bool use_wide = m.K > sc.max_e;
     if (use_wide && m.K > sc.max_f) throw std::invalid_argument("stq_prompt_gemm: K exceeds scratch");
     __half* hi = reinterpret_cast<__half*>(use_wide ? sc.hi_down : sc.hi_in);
@@ -561,7 +648,7 @@ void stq_prompt_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y,
                    m.suh, m.suh, hi, inv, (int) m.K, M);
     check_cuda("stq_prompt_in");
     const PromptGemmArgs args = make_prompt_args(m, nullptr, hi, inv, y, ld_y, M, 0, (int) m.rows);
-    if (mode == StqPromptMode::Hybrid) launch_prompt_gemm_t<true>(args, st);
+    if (mode == StqPromptMode::Hybrid || mode == StqPromptMode::Fp16Acc) launch_prompt_gemm_t<true>(args, st);
     else launch_prompt_gemm_t<false>(args, st);
     bk::launch_pdl(stq_prompt_out_inplace_kernel, dim3((unsigned) (m.rows / kHad), (unsigned) M), dim3(kHad), 0, st, y,
                    m.svh, ld_y);
@@ -576,11 +663,15 @@ void stq_prompt_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const voi
     if (gate.rows != up.rows || gate.K != up.K || gate.K > sc.max_e)
         throw std::invalid_argument("stq_prompt_swiglu: gate/up shape or scratch mismatch");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
-    if (effective_prompt_mode() != StqPromptMode::Fp16) {
+    const StqPromptMode mode = effective_prompt_mode();
+    if (mode == StqPromptMode::Mxfp8All || mode == StqPromptMode::Hybrid) {
         stq_prompt_mxfp8_swiglu(gate, up, x, x_bf16, y_f32, act_h, M, sc, st);
         return;
     }
-    run_swiglu_strips_fp16(gate, up, x, x_bf16, nullptr, 0.f, M, y_f32, act_h, nullptr, nullptr, nullptr, sc, st);
+    if (mode == StqPromptMode::I8 || mode == StqPromptMode::Fp8)
+        throw std::runtime_error("museglimmer stq_prompt: INT8/FP8 prompt path not built");
+    run_swiglu_strips_fp16(gate, up, x, x_bf16, nullptr, 0.f, M, y_f32, act_h, nullptr, nullptr, nullptr, sc, st,
+                           mode == StqPromptMode::Fp16Acc);
 }
 
 void stq_prompt_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, const void* x, bool x_bf16,
@@ -592,13 +683,20 @@ void stq_prompt_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDen
     if (gate.rows != up.rows || gate.K != up.K || down.K != gate.rows || gate.K > sc.max_e || down.K > sc.max_f)
         throw std::invalid_argument("stq_prompt_mlp: gate/up/down shape or scratch mismatch");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
-    if (effective_prompt_mode() != StqPromptMode::Fp16) {
+    const StqPromptMode mode = effective_prompt_mode();
+    if (mode == StqPromptMode::Mxfp8All || mode == StqPromptMode::Hybrid) {
         stq_prompt_mxfp8_mlp(gate, up, down, x, x_bf16, nullptr, 0.f, y, ld_y, M, sc, st);
         return;
     }
+    if (mode == StqPromptMode::I8 || mode == StqPromptMode::Fp8)
+        throw std::runtime_error("museglimmer stq_prompt: INT8/FP8 prompt path not built");
+    const bool acc_f16 = mode == StqPromptMode::Fp16Acc;
     __half* hi_down = reinterpret_cast<__half*>(sc.hi_down);
-    run_swiglu_strips_fp16(gate, up, x, x_bf16, nullptr, 0.f, M, nullptr, nullptr, down.suh, hi_down, sc.inv_down, sc, st);
-    launch_prompt_gemm_t<false>(make_prompt_args(down, nullptr, hi_down, sc.inv_down, y, ld_y, M, 0, (int) down.rows), st);
+    run_swiglu_strips_fp16(gate, up, x, x_bf16, nullptr, 0.f, M, nullptr, nullptr, down.suh, hi_down, sc.inv_down, sc, st,
+                           acc_f16);
+    const PromptGemmArgs da = make_prompt_args(down, nullptr, hi_down, sc.inv_down, y, ld_y, M, 0, (int) down.rows);
+    if (acc_f16) launch_prompt_gemm_t<true>(da, st);
+    else launch_prompt_gemm_t<false>(da, st);
     bk::launch_pdl(stq_prompt_out_inplace_kernel, dim3((unsigned) (down.rows / kHad), (unsigned) M), dim3(kHad), 0, st,
                    y, down.svh, ld_y);
     check_cuda("stq_prompt_down_out");
@@ -615,13 +713,20 @@ void stq_prompt_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const S
         gate.K > kNormHeld * kNormThreads)
         throw std::invalid_argument("stq_prompt_norm_mlp: shape or scratch mismatch");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
-    if (effective_prompt_mode() != StqPromptMode::Fp16) {
+    const StqPromptMode mode = effective_prompt_mode();
+    if (mode == StqPromptMode::Mxfp8All || mode == StqPromptMode::Hybrid) {
         stq_prompt_mxfp8_mlp(gate, up, down, x, false, norm_w, eps, y, ld_y, M, sc, st);
         return;
     }
+    if (mode == StqPromptMode::I8 || mode == StqPromptMode::Fp8)
+        throw std::runtime_error("museglimmer stq_prompt: INT8/FP8 prompt path not built");
+    const bool acc_f16 = mode == StqPromptMode::Fp16Acc;
     __half* hi_down = reinterpret_cast<__half*>(sc.hi_down);
-    run_swiglu_strips_fp16(gate, up, x, false, norm_w, eps, M, nullptr, nullptr, down.suh, hi_down, sc.inv_down, sc, st);
-    launch_prompt_gemm_t<false>(make_prompt_args(down, nullptr, hi_down, sc.inv_down, y, ld_y, M, 0, (int) down.rows), st);
+    run_swiglu_strips_fp16(gate, up, x, false, norm_w, eps, M, nullptr, nullptr, down.suh, hi_down, sc.inv_down, sc, st,
+                           acc_f16);
+    const PromptGemmArgs da = make_prompt_args(down, nullptr, hi_down, sc.inv_down, y, ld_y, M, 0, (int) down.rows);
+    if (acc_f16) launch_prompt_gemm_t<true>(da, st);
+    else launch_prompt_gemm_t<false>(da, st);
     bk::launch_pdl(stq_prompt_out_inplace_kernel, dim3((unsigned) (down.rows / kHad), (unsigned) M), dim3(kHad), 0, st,
                    y, down.svh, ld_y);
     check_cuda("stq_prompt_norm_down_out");

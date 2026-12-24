@@ -31,10 +31,16 @@ struct StqDecodeScratch {
 /// Carved device scratch for dense STQ prompt calls of up to C rows (kChunk).
 struct StqPromptScratch {
     static constexpr int kStripRows = 2048;   ///< FFN gate/up strip width (multiple of 128, L2-friendly)
-    uint16_t* hi_in = nullptr;     ///< [2][C][max(E, qd)] fp16 (also base of MXFP8 aliased pool)
+    uint16_t* hi_in = nullptr;     ///< [2][C][max(E, qd)] fp16 (also base of MXFP8 / int8 aliased pool)
     float* inv_in = nullptr;       ///< [2][C][max(E, qd) / 128] fp32
     uint16_t* hi_down = nullptr;   ///< [C][F] fp16 (SwiGLU transformed down activations)
     float* inv_down = nullptr;     ///< [C][F / 128] fp32
+    // Explicit 8-bit activation views for the Ada INT8 prompt path. They alias the storage of hi_in / hi_down (half
+    // the bytes are enough), but are separate typed pointers and layouts: i8_in is row-major int8 codes
+    // [2][C][max_e] (matrix, token, K), i8_down [C][F] (token, K); the matching scales are inv_in / inv_down
+    // (per-token per-128-K float s_a). Never write the fp16 and int8 views in one call.
+    int8_t* i8_in = nullptr;
+    int8_t* i8_down = nullptr;
     float* u_gu = nullptr;         ///< [2][C][kStripRows] fp32 (gate+up strip outputs)
     int max_rows = 0;
     int64_t max_e = 0;
@@ -48,10 +54,19 @@ enum class StqPromptMode {
     Hybrid = 0,     ///< Attention in FP16 (f16 block accum + f32 outer), MLP in MXFP8 (mxf8f6f4, f32 accum)
     Fp16 = 1,       ///< Exact FP16->FP32 path for both Attention and MLP (reference baseline)
     Mxfp8All = 2,   ///< MXFP8 (mxf8f6f4, f32 accum) for both Attention and MLP
+    Fp16Acc = 3,    ///< FP16 inputs with FP16-accumulate MMA per 128-K block folded into FP32, Attention and MLP
+    I8 = 4,         ///< Ada sm_89 only: per-128-K int8 activations (s_a=amax/127) x int8 weights (s_w=1/31)
+    Fp8 = 5,        ///< Ada sm_89 only: E4M3 activations x E4M3 weights with power-of-two 128-K activation scales
 };
 
-/// Active prompt mode (defaults to Mxfp8All).
+/// Active prompt mode (defaults to Mxfp8All; BASALT_GLIMMER_STQ_PROMPT overrides once at start).
 StqPromptMode stq_prompt_mode();
+/// The mode actually dispatched on the current device after capability and fallback checks.
+StqPromptMode stq_prompt_effective_mode();
+/// Human-readable mode name ("fp16", "fp16acc", "mxfp8", "hybrid", "i8", "fp8").
+const char* stq_prompt_mode_name(StqPromptMode mode);
+/// Parse/validate the Muse Glimmer environment switches now (startup validation; throws std::invalid_argument).
+void stq_prompt_env_validate();
 /// Overrides the active prompt mode (for parity tests).
 void stq_set_prompt_mode(StqPromptMode mode);
 
