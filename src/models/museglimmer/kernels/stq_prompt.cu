@@ -638,8 +638,12 @@ void stq_prompt_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y,
         stq_prompt_mxfp8_gemm(m, x, x_bf16, y, ld_y, M, sc, st);
         return;
     }
-    if (mode == StqPromptMode::I8 || mode == StqPromptMode::Fp8)
-        throw std::runtime_error("museglimmer stq_prompt: INT8/FP8 prompt path not built");
+    if (mode == StqPromptMode::I8) {
+        stq_prompt_i8_gemm(m, x, x_bf16, y, ld_y, M, sc, st);
+        return;
+    }
+    if (mode == StqPromptMode::Fp8)
+        throw std::runtime_error("museglimmer stq_prompt: fp8 path was not selected by the MMA probe");
     const bool use_wide = m.K > sc.max_e;
     if (use_wide && m.K > sc.max_f) throw std::invalid_argument("stq_prompt_gemm: K exceeds scratch");
     __half* hi = reinterpret_cast<__half*>(use_wide ? sc.hi_down : sc.hi_in);
@@ -668,8 +672,12 @@ void stq_prompt_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const voi
         stq_prompt_mxfp8_swiglu(gate, up, x, x_bf16, y_f32, act_h, M, sc, st);
         return;
     }
-    if (mode == StqPromptMode::I8 || mode == StqPromptMode::Fp8)
-        throw std::runtime_error("museglimmer stq_prompt: INT8/FP8 prompt path not built");
+    if (mode == StqPromptMode::I8) {
+        stq_prompt_i8_swiglu(gate, up, x, x_bf16, y_f32, act_h, M, sc, st);
+        return;
+    }
+    if (mode == StqPromptMode::Fp8)
+        throw std::runtime_error("museglimmer stq_prompt: fp8 path was not selected by the MMA probe");
     run_swiglu_strips_fp16(gate, up, x, x_bf16, nullptr, 0.f, M, y_f32, act_h, nullptr, nullptr, nullptr, sc, st,
                            mode == StqPromptMode::Fp16Acc);
 }
@@ -688,8 +696,12 @@ void stq_prompt_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDen
         stq_prompt_mxfp8_mlp(gate, up, down, x, x_bf16, nullptr, 0.f, y, ld_y, M, sc, st);
         return;
     }
-    if (mode == StqPromptMode::I8 || mode == StqPromptMode::Fp8)
-        throw std::runtime_error("museglimmer stq_prompt: INT8/FP8 prompt path not built");
+    if (mode == StqPromptMode::I8) {
+        stq_prompt_i8_mlp(gate, up, down, x, x_bf16, nullptr, 0.f, y, ld_y, M, sc, st);
+        return;
+    }
+    if (mode == StqPromptMode::Fp8)
+        throw std::runtime_error("museglimmer stq_prompt: fp8 path was not selected by the MMA probe");
     const bool acc_f16 = mode == StqPromptMode::Fp16Acc;
     __half* hi_down = reinterpret_cast<__half*>(sc.hi_down);
     run_swiglu_strips_fp16(gate, up, x, x_bf16, nullptr, 0.f, M, nullptr, nullptr, down.suh, hi_down, sc.inv_down, sc, st,
@@ -718,8 +730,12 @@ void stq_prompt_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const S
         stq_prompt_mxfp8_mlp(gate, up, down, x, false, norm_w, eps, y, ld_y, M, sc, st);
         return;
     }
-    if (mode == StqPromptMode::I8 || mode == StqPromptMode::Fp8)
-        throw std::runtime_error("museglimmer stq_prompt: INT8/FP8 prompt path not built");
+    if (mode == StqPromptMode::I8) {
+        stq_prompt_i8_mlp(gate, up, down, x, false, norm_w, eps, y, ld_y, M, sc, st);
+        return;
+    }
+    if (mode == StqPromptMode::Fp8)
+        throw std::runtime_error("museglimmer stq_prompt: fp8 path was not selected by the MMA probe");
     const bool acc_f16 = mode == StqPromptMode::Fp16Acc;
     __half* hi_down = reinterpret_cast<__half*>(sc.hi_down);
     run_swiglu_strips_fp16(gate, up, x, false, norm_w, eps, M, nullptr, nullptr, down.suh, hi_down, sc.inv_down, sc, st,

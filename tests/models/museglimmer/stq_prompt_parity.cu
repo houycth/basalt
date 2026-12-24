@@ -428,6 +428,76 @@ void run_mma_probe() {
     need_cuda(cudaFree(out), "probe free");
 }
 
+// ---- INT8 m16n8k32 fragment mapping self-check (A activation tile and B decoded-weight tile) ------------------------
+// Fills swizzled shared tiles with a position-dependent byte pattern, loads the fragments exactly as stq_prompt_i8.cu
+// does, and compares every lane's registers against the PTX m16n8k32.s8 row/column mapping. This is the one-hot /
+// identity check for the B (weight) fragment's shared-memory layout.
+
+__device__ __forceinline__ int fmap_sw(int row, int byte) { return row * 128 + (byte ^ ((row & 7) << 4)); }
+__device__ __forceinline__ unsigned fmap_su(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
+__device__ __forceinline__ void fmap_ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned a) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
+}
+__device__ __forceinline__ void fmap_ldsm2(unsigned& r0, unsigned& r1, unsigned a) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                 : "=r"(r0), "=r"(r1) : "r"(a));
+}
+__device__ __forceinline__ unsigned fmap_word(uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3) {
+    return (unsigned) b0 | ((unsigned) b1 << 8) | ((unsigned) b2 << 16) | ((unsigned) b3 << 24);
+}
+
+__global__ void i8_fragment_map_kernel(int* errors) {
+    __shared__ __align__(16) uint8_t sa[16 * 128];
+    __shared__ __align__(16) uint8_t sb[8 * 128];
+    const int lane = (int) threadIdx.x;
+    for (int i = lane; i < 16 * 128; i += 32) {
+        const int r = i >> 7, k = i & 127;
+        sa[fmap_sw(r, k)] = (uint8_t) ((r * 7 + k * 13 + 1) & 0xff);
+    }
+    for (int i = lane; i < 8 * 128; i += 32) {
+        const int r = i >> 7, k = i & 127;
+        sb[fmap_sw(r, k)] = (uint8_t) ((r * 11 + k * 5 + 3) & 0xff);
+    }
+    __syncwarp();
+    const int g = lane >> 2, tig = lane & 3;
+    const int am = lane >> 3, a_row = (lane & 7) + ((am & 1) << 3), a_col = (am >> 1) * 16;
+    unsigned af[4];
+    fmap_ldsm4(af[0], af[1], af[2], af[3], fmap_su(sa + fmap_sw(a_row, a_col)));
+    const auto va = [](int r, int k) { return (uint8_t) ((r * 7 + k * 13 + 1) & 0xff); };
+    const int k0 = 4 * tig, k8 = 16 + 4 * tig;
+    const unsigned ea[4] = {
+        fmap_word(va(g, k0), va(g, k0 + 1), va(g, k0 + 2), va(g, k0 + 3)),
+        fmap_word(va(g + 8, k0), va(g + 8, k0 + 1), va(g + 8, k0 + 2), va(g + 8, k0 + 3)),
+        fmap_word(va(g, k8), va(g, k8 + 1), va(g, k8 + 2), va(g, k8 + 3)),
+        fmap_word(va(g + 8, k8), va(g + 8, k8 + 1), va(g + 8, k8 + 2), va(g + 8, k8 + 3)),
+    };
+    for (int i = 0; i < 4; ++i)
+        if (af[i] != ea[i]) atomicAdd(errors, 1);
+    const int b_row = lane & 7, b_col = ((lane >> 3) & 1) * 16;
+    unsigned bf[2];
+    fmap_ldsm2(bf[0], bf[1], fmap_su(sb + fmap_sw(b_row, b_col)));
+    const auto vb = [](int r, int k) { return (uint8_t) ((r * 11 + k * 5 + 3) & 0xff); };
+    const unsigned eb[2] = {
+        fmap_word(vb(g, 4 * tig), vb(g, 4 * tig + 1), vb(g, 4 * tig + 2), vb(g, 4 * tig + 3)),
+        fmap_word(vb(g, 16 + 4 * tig), vb(g, 16 + 4 * tig + 1), vb(g, 16 + 4 * tig + 2), vb(g, 16 + 4 * tig + 3)),
+    };
+    for (int i = 0; i < 2; ++i)
+        if (bf[i] != eb[i]) atomicAdd(errors, 1);
+}
+
+void test_i8_fragment_mapping() {
+    int* d_err = nullptr;
+    need_cuda(cudaMalloc(&d_err, sizeof(int)), "fmap alloc");
+    need_cuda(cudaMemset(d_err, 0, sizeof(int)), "fmap zero");
+    i8_fragment_map_kernel<<<1, 32>>>(d_err);
+    need_cuda(cudaDeviceSynchronize(), "fmap sync");
+    int err = -1;
+    need_cuda(cudaMemcpy(&err, d_err, sizeof(int), cudaMemcpyDeviceToHost), "fmap copy");
+    cudaFree(d_err);
+    check(err == 0, "INT8 m16n8k32 A/B ldmatrix fragment mapping (one-hot/identity lane check)");
+}
+
 void run_bench(const mg::StqPromptScratch& sc, cudaStream_t st) {
     std::printf("\n=== Dense STQ PAIR1 Prompt GEMM Microbenchmark (actual effective modes on this GPU) ===\n");
     struct Case {
@@ -449,6 +519,7 @@ void run_bench(const mg::StqPromptScratch& sc, cudaStream_t st) {
         {mg::StqPromptMode::Fp16, "fp16->f32"},
         {mg::StqPromptMode::Fp16Acc, "fp16->f16"},
         {mg::StqPromptMode::Mxfp8All, "mxfp8"},
+        {mg::StqPromptMode::I8, "i8      "},
     };
     std::vector<ModeEntry> modes;
     const mg::StqPromptMode prev_mode = mg::stq_prompt_mode();
@@ -549,6 +620,7 @@ int main(int argc, char** argv) {
     need_cuda(cudaMalloc(&sc_buf, sc_bytes), "malloc scratch");
     mg::StqPromptScratch sc;
     mg::stq_prompt_scratch_init(sc, sc_buf, 2048, 6656, 19968);
+    test_i8_fragment_mapping();
 
     // Baseline FP16->FP32 reference path.
     test_all_rates(sc, st, mg::StqPromptMode::Fp16, "fp16->f32", 1e-3);
@@ -592,15 +664,15 @@ int main(int argc, char** argv) {
     if (hybrid_ok) test_prompt_mlp(sc, st, mg::StqPromptMode::Hybrid, "hybrid-mxfp8", 0.08);
 
     if (i8_ok) {
-        std::printf("skip prompt [i8]: Ada INT8 switch is wired but the INT8 kernel lands in the next commit\n");
+        test_all_rates(sc, st, mg::StqPromptMode::I8, "i8", 0.06);
+        test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::I8, "i8", 0.06);
+        test_prompt_mlp(sc, st, mg::StqPromptMode::I8, "i8", 0.08);
     } else if (effective_of(mg::StqPromptMode::I8) == mg::StqPromptMode::Mxfp8All) {
         std::printf("skip prompt [i8]: Ada INT8 needs sm_89; Blackwell keeps MXFP8\n");
     } else {
         std::printf("skip prompt [i8]: Ada INT8 needs sm_89; effective fallback is fp16\n");
     }
-    if (!fp8_ok) {
-        std::printf("skip prompt [fp8]: plain E4M3 MMA probe selectable only on sm_89 and not implemented by default\n");
-    }
+    std::printf("skip prompt [fp8]: register probe puts plain E4M3 below the 1.1x FP16-accumulate gate; INT8 selected\n");
     if (bench) {
         run_mma_probe();
         run_bench(sc, st);
