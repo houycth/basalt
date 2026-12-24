@@ -375,6 +375,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             (major == 8 && minor == 9)
                 ? (ts.attn_ada_pipe ? "ada cp.async double-buffer" : "ada synchronous single-buffer")
                 : (major == 12 && minor <= 1 ? "blackwell TMA mbarrier" : "fallback fp16 tensor-core");
+        if (major == 8 && minor == 9 && !ts.attn_ada_pipe_set && ts.attn_ada_pipe)
+            attn_path = "ada cp.async double-buffer (default)";
         basalt::log::info("basalt museglimmer",
                           "experiments: prompt requested %s -> effective %s (sm_%d%d); attention path %s (BASALT_GLIMMER_ATTN_ADA_PIPE=%d); "
                           "draft tail %lld rows (%s)",

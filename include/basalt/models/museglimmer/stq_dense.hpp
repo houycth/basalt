@@ -59,7 +59,8 @@ enum class StqPromptMode {
     Fp8 = 5,        ///< reserved: plain E4M3 was rejected by the MMA probe; resolves to Fp16 on Ada, MXFP8 on Blackwell
 };
 
-/// Active prompt mode (defaults to Mxfp8All; BASALT_GLIMMER_STQ_PROMPT overrides once at start).
+/// Active requested prompt mode (unset env: sm_89 -> I8, Blackwell -> Mxfp8All, other cards -> Fp16; the
+/// BASALT_GLIMMER_STQ_PROMPT environment variable overrides once at start).
 StqPromptMode stq_prompt_mode();
 /// The mode actually dispatched on the current device after capability and fallback checks.
 StqPromptMode stq_prompt_effective_mode();

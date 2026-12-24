@@ -17,9 +17,12 @@ namespace basalt::models::museglimmer::tuning {
 enum class PromptChoice : int { Default = 0, Fp16 = 1, Fp16Acc = 2, I8 = 3, Fp8 = 4 };
 
 struct Settings {
-    PromptChoice prompt = PromptChoice::Default;   ///< BASALT_GLIMMER_STQ_PROMPT (unset: legacy default Mxfp8All)
+    PromptChoice prompt = PromptChoice::Default;   ///< BASALT_GLIMMER_STQ_PROMPT (unset: per-card default)
     bool prompt_set = false;
-    bool attn_ada_pipe = false;                    ///< BASALT_GLIMMER_ATTN_ADA_PIPE=0|1
+    // O3 Ada attention double-buffer. The 2026-12-24 quality/bitwise/vision validation enabled it as the sm_89
+    // default; BASALT_GLIMMER_ATTN_ADA_PIPE=0 keeps the old synchronous kernel, =1 forces it. Non-Ada paths ignore it.
+    bool attn_ada_pipe = true;
+    bool attn_ada_pipe_set = false;
     int64_t draft_tail = 0;                        ///< BASALT_GLIMMER_DRAFT_TAIL=<rows> (0: off)
 };
 
@@ -56,6 +59,7 @@ inline Settings parse_settings() {
     }
     if (const char* a = env_text("BASALT_GLIMMER_ATTN_ADA_PIPE")) {
         const std::string v = a;
+        s.attn_ada_pipe_set = true;
         if (v == "0") s.attn_ada_pipe = false;
         else if (v == "1") s.attn_ada_pipe = true;
         else

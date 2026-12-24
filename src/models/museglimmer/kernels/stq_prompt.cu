@@ -566,7 +566,15 @@ void run_swiglu_strips_fp16(const StqDenseMat& gate, const StqDenseMat& up, cons
 StqPromptMode stq_prompt_mode() {
     std::call_once(g_prompt_env_once, apply_prompt_env);
     int v = g_prompt_mode.load(std::memory_order_acquire);
-    if (v < 0) v = blackwell_mxfp8(current_cc()) ? (int) StqPromptMode::Mxfp8All : (int) StqPromptMode::Fp16;
+    if (v < 0) {
+        // Unset environment: per-card validated default. Quality gate 2026-12-24 (417 conversations, 322,164 rows)
+        // passed for both FP16-accumulate and INT8; INT8 is the sm_89 default (faster), FP16-accumulate is opt-in.
+        // sm_86 and other cards stay on the baseline Fp16 (not validated); Blackwell keeps MXFP8.
+        const DeviceCc cc = current_cc();
+        if (blackwell_mxfp8(cc)) v = (int) StqPromptMode::Mxfp8All;
+        else if (ada_sm89(cc)) v = (int) StqPromptMode::I8;
+        else v = (int) StqPromptMode::Fp16;
+    }
     return static_cast<StqPromptMode>(v);
 }
 
@@ -584,17 +592,18 @@ const char* stq_prompt_mode_name(StqPromptMode mode) {
 
 namespace {
 // The requested mode, with unavailable modes falling back by capability. MXFP8 block-scaled MMA needs Blackwell
-// (sm_120/121); without it Hybrid and Mxfp8All fall back to Fp16Acc (attention's FP16->FP16 block accum, and the
-// closest MLP fallback). The Ada INT8/FP8 paths run only on exact sm_89; Blackwell keeps MXFP8 and other cards fall
-// back to Fp16.
+// (sm_120/121); on the validated Ada sm_89 card Hybrid and Mxfp8All fall back to Fp16Acc (attention's FP16->FP16
+// block accum, and the closest MLP fallback). sm_86 is untested and stays on the baseline Fp16 for those automatic
+// fallbacks (explicit Fp16Acc is still accepted on any card). The Ada INT8 path runs only on exact sm_89; Blackwell
+// keeps MXFP8 and other cards fall back to Fp16. The unset-environment default is chosen in stq_prompt_mode().
 StqPromptMode effective_mode(StqPromptMode requested) {
     const DeviceCc cc = current_cc();
     const bool mx = blackwell_mxfp8(cc), ada = ada_sm89(cc);
     switch (requested) {
         case StqPromptMode::Fp16: return StqPromptMode::Fp16;
         case StqPromptMode::Fp16Acc: return StqPromptMode::Fp16Acc;
-        case StqPromptMode::Hybrid: return mx ? StqPromptMode::Hybrid : StqPromptMode::Fp16Acc;
-        case StqPromptMode::Mxfp8All: return mx ? StqPromptMode::Mxfp8All : StqPromptMode::Fp16Acc;
+        case StqPromptMode::Hybrid: return mx ? StqPromptMode::Hybrid : (ada ? StqPromptMode::Fp16Acc : StqPromptMode::Fp16);
+        case StqPromptMode::Mxfp8All: return mx ? StqPromptMode::Mxfp8All : (ada ? StqPromptMode::Fp16Acc : StqPromptMode::Fp16);
         case StqPromptMode::I8:
             if (ada) return requested;
             return mx ? StqPromptMode::Mxfp8All : StqPromptMode::Fp16;
