@@ -44,6 +44,9 @@ UNUSED, NORMAL, CONTROL, USER_DEFINED, BYTE = 5, 1, 3, 4, 6
 # The pre-tokenizer split of the qwen35 vocabulary as Hugging Face tokenizers writes it.
 QWEN35_HF_SPLIT = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}"
                    r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+")
+# The split transformers' Qwen2Tokenizer saves in place of the checkpoint's own: the same without the marks.
+QWEN2_HF_SPLIT = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}"
+                  r"| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+")
 
 
 # ------------------------------------------------------------------ metadata and tokenizer
@@ -120,8 +123,10 @@ def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str | None = Q
     """The tokenizer as GGUF metadata (llama.cpp's gpt2 conversion): ids without a token become `[PADn]` (unused),
     added tokens are control tokens when marked special or written `<|...|>`, other added tokens user-defined.
     `pre_name` is the pre-tokenizer the engine runs, `split` the one regex the checkpoint's tokenizer.json must carry
-    for it; `n_vocab` the ids kept (default the config's vocab_size). `split` None: the SentencePiece-style BPE
-    (`_check_sentencepiece`), written as `_sentencepiece_spelling` says, its byte tokens of type BYTE."""
+    for it, or, where transformers saved QWEN2_HF_SPLIT over it, tokenizer_config.json's pretokenize_regex (qwen3_5
+    only: that save also drops Qwen4's ignore_merges); `n_vocab` the ids kept (default the config's vocab_size). `split`
+    None: the SentencePiece-style BPE (`_check_sentencepiece`), written as `_sentencepiece_spelling` says, its byte
+    tokens of type BYTE."""
     d = ck.dir
     n_vocab = int(ck.text["vocab_size"]) if n_vocab is None else int(n_vocab)
     if (d / "tokenizer.json").is_file() or not (d / "tiktoken.model").is_file():
@@ -147,7 +152,12 @@ def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str | None = Q
             raise S.ConvertError(f"tokenizer.json: a byte-fallback BPE, not the {pre_name} byte-level one")
         pre = tj.get("pre_tokenizer") or {}
         splits = [p.get("pattern", {}).get("Regex") for p in pre.get("pretokenizers", []) if p.get("type") == "Split"]
-        if splits != [split]:
+        # the whole sequence, since add_prefix_space or a second regex would change the ids; trim_offsets moves offsets only
+        steps = [{k: v for k, v in p.items() if k != "trim_offsets"} for p in pre.get("pretokenizers", [])]
+        resaved = (str(ck.text.get("model_type")).startswith("qwen3_5") and tcfg.get("pretokenize_regex") == split
+                   and steps == [{"type": "Split", "pattern": {"Regex": QWEN2_HF_SPLIT}, "behavior": "Isolated", "invert": False},
+                                 {"type": "ByteLevel", "add_prefix_space": False, "use_regex": False}])
+        if splits != [split] and not resaved:
             raise S.ConvertError(f"tokenizer.json: the pre-tokenizer is not the {pre_name} split")
         spell, literal = (lambda t: t), (lambda a: a["content"])
     rev = {int(i): t for t, i in model["vocab"].items()}
