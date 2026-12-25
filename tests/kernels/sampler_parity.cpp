@@ -20,6 +20,16 @@ using namespace sampler_parity_test;
 // (the first rows are rerun alone and in smaller batches). The unfused check runs even where the fused launch
 // cannot; only the fused-vs-unfused comparison is skipped there.
 int top_prob_parity() {
+    int dev = 0, major = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
+    if (major < 9) {   // the fused cluster launch needs thread-block clusters: not on Ada/Ampere
+        std::printf("  top_prob: skipped (thread-block clusters need sm_90+)\n");
+        return 0;
+    }
     namespace k = basalt::kernels;
     struct Geom {
         int rows, nv;

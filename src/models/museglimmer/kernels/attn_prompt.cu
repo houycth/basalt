@@ -1259,7 +1259,7 @@ bool try_launch_staged_ada(const AttnPrompt& p, PromptArgs a, int rows, int G, c
     const bool slabbed = half_bytes > p.stage_bytes;
     if (!slabbed) stage_cells = cells;
     else {
-        if constexpr (KF != (int) KvType::I8) return false;
+        if constexpr (KF == (int) KvType::F16) return false;
         const size_t need = (size_t) rows * a.sh.n_head * 4 * 2 * sizeof(float);
         stage_cells = stage_cells / kKeys * kKeys;
         if (a.sh.window > 0 || cells != a.pos0 + rows || stage_cells < kKeys || !p.stage_state || p.stage_state_bytes < need)
@@ -1276,7 +1276,7 @@ bool try_launch_staged_ada(const AttnPrompt& p, PromptArgs a, int rows, int G, c
                        static_cast<const uint8_t*>(source.v) + begin * v_cs, v_cs, k_out, v_out, count, n_kv);
         a.kv.k = k_out, a.kv.v = v_out;
         a.kv.cs = a.kv.vcs = (int64_t) cell_bytes;
-        if constexpr (KF == (int) KvType::I8) {
+        if constexpr (KF != (int) KvType::F16) {
             if (slabbed) {
                 a.kv.cap = count, a.key_begin = (int) begin, a.key_end = (int) begin + count;
                 launch_ada<(int) KvType::F16, kKeys>(a, rows, G, st);
@@ -1285,6 +1285,31 @@ bool try_launch_staged_ada(const AttnPrompt& p, PromptArgs a, int rows, int G, c
         }
         launch_ada<(int) KvType::F16, kKeys>(a, rows, G, st);
     }
+    return true;
+}
+
+template <int KF, int kKeys>
+bool try_launch_raw_staged_ada(const AttnPrompt& p, PromptArgs a, int rows, int G, cudaStream_t st) {
+    if (!p.stage_k || !p.stage_v) return false;
+    const int64_t cells = std::min<int64_t>(a.kv.cap, a.pos0 + rows);
+    if (cells <= 0) return false;
+    const int64_t cb = kv_cell_bytes((KvType) KF, a.sh.n_kv, HD);
+    if ((a.kv.cs && a.kv.cs != cb) || (a.kv.vcs && a.kv.vcs != cb)) return false;
+    const size_t raw_bytes = (size_t) cells * (size_t) cb;
+    if (raw_bytes > p.stage_bytes) return false;
+    StageHostKv sk;
+    sk.k_src = a.kv.k;
+    sk.v_src = a.kv.v;
+    sk.k_dst = p.stage_k;
+    sk.v_dst = p.stage_v;
+    sk.cell_bytes = cb;
+    sk.max_cells = cells;
+    sk.mode = StageHostMode::Full;
+    stage_host_kv(sk, st);
+    a.kv.k = p.stage_k;
+    a.kv.v = p.stage_v;
+    a.kv.cs = a.kv.vcs = cb;
+    launch_ada<KF, kKeys>(a, rows, G, st);
     return true;
 }
 
@@ -1381,12 +1406,27 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     if (below_sm90_card()) {
         if (p.kv_type == KvType::F16) {
             if (!try_launch_staged_ada<F16, 48>(p, a, rows, G, st)) launch_ada<F16, 48>(a, rows, G, st);
-        } else if (p.kv_type == KvType::I8) {
-            if (!try_launch_staged_ada<I8, 32>(p, a, rows, G, st)) launch_ada<I8, 32>(a, rows, G, st);
-        } else if (p.kv_type == KvType::N4) {
-            if (!try_launch_staged_ada<N4, 32>(p, a, rows, G, st)) launch_ada<N4, 32>(a, rows, G, st);
         } else {
-            if (!try_launch_staged_ada<F8, 48>(p, a, rows, G, st)) launch_ada<F8, 48>(a, rows, G, st);
+            const bool expand_fp16 = rows >= 128 && p.pos0 + rows >= 4096;
+            if (p.kv_type == KvType::I8) {
+                if (expand_fp16) {
+                    if (!try_launch_staged_ada<I8, 32>(p, a, rows, G, st)) launch_ada<I8, 32>(a, rows, G, st);
+                } else if (!p.host_vmm || !try_launch_raw_staged_ada<I8, 32>(p, a, rows, G, st)) {
+                    if (!p.host_vmm || !try_launch_staged_ada<I8, 32>(p, a, rows, G, st)) launch_ada<I8, 32>(a, rows, G, st);
+                }
+            } else if (p.kv_type == KvType::N4) {
+                if (expand_fp16) {
+                    if (!try_launch_staged_ada<N4, 32>(p, a, rows, G, st)) launch_ada<N4, 32>(a, rows, G, st);
+                } else if (!p.host_vmm || !try_launch_raw_staged_ada<N4, 32>(p, a, rows, G, st)) {
+                    if (!p.host_vmm || !try_launch_staged_ada<N4, 32>(p, a, rows, G, st)) launch_ada<N4, 32>(a, rows, G, st);
+                }
+            } else {
+                if (expand_fp16) {
+                    if (!try_launch_staged_ada<F8, 48>(p, a, rows, G, st)) launch_ada<F8, 48>(a, rows, G, st);
+                } else if (!p.host_vmm || !try_launch_raw_staged_ada<F8, 48>(p, a, rows, G, st)) {
+                    if (!p.host_vmm || !try_launch_staged_ada<F8, 48>(p, a, rows, G, st)) launch_ada<F8, 48>(a, rows, G, st);
+                }
+            }
         }
     } else {
         const bool expand_fp16 = rows >= 128 && p.pos0 + rows >= 4096;

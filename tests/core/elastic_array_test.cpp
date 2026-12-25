@@ -3,6 +3,7 @@
 // gives back what it mapped. Needs a CUDA device; skips (77) without one.
 #include "basalt/core/device.hpp"
 #include "basalt/core/elastic_array.hpp"
+#include "basalt/platform/system.hpp"
 #include "basalt/core/kv_reservoir.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/vmm.hpp"
@@ -265,9 +266,11 @@ int main() {
         d.trim(0, &res);
         check(res.owned_pages() == 0, "a trim releases them");
     }
-    if (int dev = 0; cudaGetDevice(&dev) == cudaSuccess && !basalt::core::device_is_integrated(dev)) {
+    if (int dev = 0; cudaGetDevice(&dev) == cudaSuccess && !basalt::core::device_is_integrated(dev) &&
+                     !basalt::platform::gpu_memory_pages()) {
         // a grow past what the card has is out of memory wherever the driver says so (making the pages, or giving access to
-        // them): nothing stays mapped, and the array still grows
+        // them): nothing stays mapped, and the array still grows. A driver that pages device memory (Windows WDDM) lets
+        // the allocation run past the card into system memory (tests/model/batch_graph_memory_test.cu's reason).
         uint64_t free_b = 0, total_b = 0;
         check(basalt::core::device_memory(-1, free_b, total_b, err), "read the card's memory");
         const uint64_t past = (total_b / gran + 1) * gran;
@@ -277,7 +280,8 @@ int main() {
         check(d.backed() == 0 && d.usable(), "what it mapped went back");
         check(d.ensure(gran, 0, err) && d.backed() == gran, "the array still grows");
     }
-    if (int dev = 0; cudaGetDevice(&dev) == cudaSuccess && !basalt::core::device_is_integrated(dev)) {
+    if (int dev = 0; cudaGetDevice(&dev) == cudaSuccess && !basalt::core::device_is_integrated(dev) &&
+                     !basalt::platform::gpu_memory_pages()) {
         // the copy of a shared page the card lacks the memory for is out of memory too: the page stays shared, and the copy
         // works once there is room (the card is filled with real pages: a driver may refuse to map a part of a larger one)
         uint64_t free_b = 0, total_b = 0;
