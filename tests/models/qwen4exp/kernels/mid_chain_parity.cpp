@@ -271,6 +271,142 @@ int ada_main(int iters) {
     return bad != 0;
 }
 
+// --hold on compute capability 8.9: one SM held by a spin kernel for <ms> while the 2048-wide mid chain launches with
+// every CTA (the persistent kernel needs all SMs).  Held below the kernel's wait bound (200 ms) the launch waits for the
+// release and has the bits of a free launch; held past it the waits give up, the abort word is set, the launch ends and
+// the next launch is bitwise again (the first launch of a graph clears the barrier).
+int ada_hold_main(int hold_ms, int sms) {
+    constexpr int n = 2048, hv = 32, hk = 16, S = 128, c = (2 * hk + hv) * S, zv = hv * S, nq = c, nz = zv, no = n;
+    constexpr int tm = K::kMidChainMaxT;
+    constexpr unsigned long long kBoundNs = 200000000ull;   // mid_chain_ada.cu's kAdaWaitNs
+    K::mid_chain_ada_enable(true, true);   // z on dense_tc: the engine's unfused path at 2048 (seq below)
+    K::mid_chain_init();
+    std::mt19937 rng(37);
+    auto zf = [&](size_t k) { return upload(std::vector<float>(k)); };
+    float* x = upload(randn((size_t) tm * n, 1.f, rng));
+    float *qkv = zf((size_t) tm * c), *z = zf((size_t) tm * zv), *hh = zf((size_t) tm * c), *gate = zf((size_t) tm * hv),
+          *beta = zf((size_t) tm * hv), *y = zf((size_t) tm * zv), *bo = zf((size_t) tm * n);
+    const size_t xqb = (size_t) tm * (n / 32) * 36, yqb = (size_t) tm * (zv / 32) * 36;
+    uint8_t* xq = upload(std::vector<uint8_t>(xqb));
+    uint8_t* yq = upload(std::vector<uint8_t>(yqb));
+    uint8_t* wq = upload(rand_type_host(8, (size_t) nq * (n / 256), rng));
+    uint8_t* wz = upload(rand_type_host(8, (size_t) nz * (n / 256), rng));
+    uint8_t* wo = upload(rand_type_host(8, (size_t) no * (zv / 256), rng));
+    K::DecRecArgs rec{};
+    rec.state = upload(randn((size_t) S * hv * S + (size_t) c * 3, 0.1f, rng));
+    rec.conv_w = upload(randn((size_t) c * 4, 0.5f, rng));
+    std::vector<float> dt = randn(hv, 1.f, rng), sa(hv), gm(S);
+    for (auto& v : sa) v = -std::exp(randn(1, 1.f, rng)[0]);
+    for (auto& v : gm) v = 1.f + randn(1, 0.1f, rng)[0];
+    rec.dt = upload(dt); rec.ssm_a = upload(sa); rec.gamma = upload(gm);
+    std::vector<uint16_t> wa((size_t) hv * n), wbt((size_t) hv * n);
+    std::normal_distribution<float> nd3(0.f, 0.03f);
+    for (auto& v : wa) v = bf16(nd3(rng));
+    for (auto& v : wbt) v = bf16(nd3(rng));
+    rec.w_alpha = upload(wa); rec.w_beta = upload(wbt);
+    rec.x = x; rec.qkv = qkv; rec.z = z; rec.h = hh; rec.gate = gate; rec.beta = beta; rec.y = y; rec.yq = yq;
+    rec.C = c; rec.n_embd = n; rec.h_k = hk; rec.h_v = hv; rec.eps = 1e-6f;
+    auto seq = [&](int T, cudaStream_t st) {
+        K::native_quantize_q8_1(x, xq, n, T, st);
+        K::dense_tc(8, wq, xq, qkv, n, c, T, st);
+        K::gdn_conv_l2_multi(rec.state + (size_t) S * hv * S, qkv, rec.conv_w, hh, c, 2 * hk, rec.eps, T, st, 0);
+        K::gdn_ab_multi(x, rec.w_alpha, rec.w_beta, rec.dt, rec.ssm_a, gate, beta, n, hv, T, st);
+        K::dense_tc(8, wz, xq, z, n, zv, T, st);
+        K::gdn_step_norm_multi(const_cast<float*>(rec.state), hh, c, gate, beta, z, rec.gamma, rec.eps, y, hk, hv, T, nullptr, st, 0);
+        K::native_quantize_q8_1(y, yq, zv, T, st);
+        K::dense_tc(8, wo, yq, bo, zv, n, T, st);
+    };
+    const std::pair<void*, size_t> bufs[] = {{xq, xqb}, {qkv, (size_t) tm * c * 4}, {z, (size_t) tm * zv * 4}, {hh, (size_t) tm * c * 4},
+                                             {gate, (size_t) tm * hv * 4}, {beta, (size_t) tm * hv * 4}, {y, (size_t) tm * zv * 4},
+                                             {yq, yqb}, {bo, (size_t) tm * n * 4}};
+    const size_t per_row[] = {(size_t) (n / 32) * 36, (size_t) c * 4, (size_t) zv * 4, (size_t) c * 4, (size_t) hv * 4,
+                              (size_t) hv * 4, (size_t) zv * 4, (size_t) (zv / 32) * 36, (size_t) n * 4};
+    auto reset = [&] { for (const auto& [p, k] : bufs) CK(cudaMemset(p, 0x7f, k)); };
+    auto snap = [&](int T) {
+        std::vector<std::vector<uint8_t>> v;
+        for (size_t k = 0; k < 9; ++k) {
+            std::vector<uint8_t> h(per_row[k] * T);
+            CK(cudaMemcpy(h.data(), bufs[k].first, h.size(), cudaMemcpyDeviceToHost));
+            v.push_back(h);
+        }
+        return v;
+    };
+    auto differing = [](const std::vector<std::vector<uint8_t>>& a, const std::vector<std::vector<uint8_t>>& b) {
+        size_t d = 0;
+        for (size_t k = 0; k < a.size(); ++k) for (size_t j = 0; j < a[k].size(); ++j) d += a[k][j] != b[k][j];
+        return d;
+    };
+    cudaStream_t s, sb;
+    CK(cudaStreamCreate(&s));
+    CK(cudaStreamCreateWithFlags(&sb, cudaStreamNonBlocking));
+    const int T = 2;
+    auto mid_args = [&](int ord) {
+        K::MidChainArgs m;
+        m.T = T; m.xq = xq; m.wq = wq; m.wz = wz; m.wo = wo; m.type_q = m.type_z = m.type_o = 8;
+        m.rec = rec; m.bo = bo; m.ctas = 0; m.ord = ord;
+        return m;
+    };
+    reset(); seq(T, s); CK(cudaStreamSynchronize(s));
+    const auto ref = snap(T);
+    int *h_go = nullptr, *h_started = nullptr, *d_go = nullptr, *d_started = nullptr;
+    CK(cudaHostAlloc((void**) &h_go, 64, cudaHostAllocMapped));
+    CK(cudaHostAlloc((void**) &h_started, 64, cudaHostAllocMapped));
+    CK(cudaHostGetDevicePointer((void**) &d_go, h_go, 0));
+    CK(cudaHostGetDevicePointer((void**) &d_started, h_started, 0));
+    auto t0 = std::chrono::steady_clock::now();
+    auto ms_since = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
+    int bad = 0;
+    for (int round = 0; round < 2; ++round) {
+        *(volatile int*) h_go = 0;
+        *(volatile int*) h_started = 0;
+        K::hc_test_hold_sms(1, d_go, d_started, sb);
+        t0 = std::chrono::steady_clock::now();
+        while (*(volatile int*) h_started < 1 && ms_since() < 2000) {}
+        if (*(volatile int*) h_started < 1) {
+            std::printf("mid_chain_parity --hold (sm_89): the SM holder did not start\n");
+            *(volatile int*) h_go = 1;
+            CK(cudaStreamSynchronize(sb));
+            return 1;
+        }
+        reset();
+        K::MidChainArgs m = mid_args(0);
+        K::mid_chain(m, s);
+        t0 = std::chrono::steady_clock::now();
+        bool early = false;
+        while (ms_since() < hold_ms)
+            if (cudaStreamQuery(s) == cudaSuccess) { early = true; break; }
+        *(volatile int*) h_go = 1;
+        const cudaError_t e = cudaStreamSynchronize(s);
+        const double ended = ms_since();
+        CK(cudaStreamSynchronize(sb));
+        const unsigned long long code = K::wait_abort_code();
+        const bool expect_abort = (unsigned long long) hold_ms * 1000000ull > kBoundNs;
+        std::printf("hold 1 of %d SMs for %d ms (wait bound %.0f ms), sm_89 mid chain: %s, ended %.1f ms after its launch (%s), abort word %s\n",
+                    sms, hold_ms, kBoundNs / 1e6, early ? "ended with the SM held" : "stuck until the release", ended,
+                    cudaGetErrorString(e), code != 0 ? K::wait_abort_text(code).c_str() : "clear");
+        bad += early && (!expect_abort || ended * 1e6 < (double) kBoundNs) ? 1 : 0;
+        bad += e != cudaSuccess ? 1 : 0;
+        if (!expect_abort) {
+            const size_t d = e == cudaSuccess ? differing(ref, snap(T)) : 0;
+            std::printf("  held below the bound: %zu bytes differ from the free launch\n", d);
+            bad += (int) d + (code != 0 ? 1 : 0);
+        } else {
+            bad += (code >> 56 & 0x7fu) == K::kWaitMidChain ? 0 : 1;
+            K::wait_abort_clear();
+            reset();
+            K::MidChainArgs m2 = mid_args(0);
+            K::mid_chain(m2, s);
+            const cudaError_t e2 = cudaStreamSynchronize(s);
+            const size_t d = e2 == cudaSuccess ? differing(ref, snap(T)) : 0;
+            std::printf("  held past the bound: the next launch %s, %zu bytes differ from the free launch, abort word %s\n",
+                        cudaGetErrorString(e2), d, K::wait_abort_code() != 0 ? "set" : "clear");
+            bad += (int) d + (e2 != cudaSuccess ? 1 : 0) + (K::wait_abort_code() != 0 ? 1 : 0);
+        }
+    }
+    std::printf(bad == 0 ? "mid_chain_parity --hold (sm_89): as expected\n" : "mid_chain_parity --hold (sm_89): %d unexpected\n", bad);
+    return bad != 0;
+}
+
 // Qwen4-35B-A3B's widths (2048 / 32 GDN value heads / hc_lr 256) on the sm_89 mid chain: bitwise against the unfused
 // sequence for T 1..8, the card's grid and a smaller one, z on native_mmvq and on dense_tc; then the time per layer in a
 // graph of 48 layers next to the sequence.
@@ -708,7 +844,9 @@ int main(int argc, char** argv) {
             return 77;
         }
         if (major == 8 && (minor == 9 || minor == 6)) {
-            if (hold_ms >= 0) { std::printf("mid_chain_parity --hold: not on compute capability 8.9 or 8.6\n"); return 77; }
+            int sms = 0;
+            CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+            if (hold_ms >= 0) return ada_hold_main(hold_ms, sms);
             if (a3b_parity_on) return ada_a3b_main(iters);
             return ada_main(iters);
         }
