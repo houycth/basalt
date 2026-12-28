@@ -25,7 +25,6 @@ namespace {
 constexpr int kAdaThreads = 512;   // four groups of 128 threads
 constexpr int kAdaDtc = 3;         // groups running dense_tc blocks: dense_tc's own three blocks per SM
 constexpr unsigned long long kAdaWaitNs = 200000000ull;   // a barrier wait's bound
-constexpr int kAbNJ = 10;          // uint4 of bf16 per lane in a 2560-wide alpha/beta row
 
 // a group's dense_tc_block<TYPE, 3, 1, 1> shared memory (smem_bytes), 128-byte aligned
 template <int TYPE>
@@ -34,7 +33,6 @@ __host__ __device__ constexpr int dtc_smem() {
 }
 
 struct AdaArgs {
-    int T;
     const float* x;                  // the read's rows
     uint8_t* xq;                     // their q8_1 rows
     const uint8_t *wq, *wz, *wo;
@@ -45,6 +43,7 @@ struct AdaArgs {
     unsigned long long* word;        // the abort word
     int pair_only;
     int z_dtc;                       // z through dense_tc's blocks after qkv
+    int in_place;                    // a one-row window writes the state and conv history itself
 };
 
 struct BarGroup {   // the barrier of a 128-thread group (ids 1..4; __syncthreads is 0)
@@ -152,15 +151,15 @@ template <> struct ZqFmt<14> {   // Q6_K: 210-byte blocks of 256 values, a warp 
         return fma_ftz(r.d, sumf, acc);
     }
 };
-constexpr int kZqIn = 32 * 8 * kAbNJ;   // the row width (n_embd)
-
 // row pairs k, k + kstep, ... (rows 2k and 2k + 1) of y[NC][n_out], one warp a pair: lane l does the work of thread l
 // of each of the four warps of a native_mmvq block in turn (the same blocks in the same order), the activation loads
 // shared by the two rows, adds their sums in that block's order, then its butterfly.  No shared memory and no barrier.
-template <int TYPE, int NC>
+// NJ: uint4 of bf16 values per lane in the n_embd-wide rows (n_embd = 32 * 8 * NJ: 8 at 2048, 10 at 2560).
+template <int TYPE, int NC, int NJ>
 __device__ __forceinline__ void zq_rows(int k, int kstep, const uint8_t* __restrict__ w, const uint8_t* x, float* y,
                                         int n_out, int lane) {
     using F = ZqFmt<TYPE>;
+    constexpr int kZqIn = 32 * 8 * NJ;
     constexpr int bpr = kZqIn / F::DIV, xs = kZqIn / 32, NIT = (bpr + F::BPI - 1) / F::BPI;
     for (; 2 * k < n_out; k += kstep) {
         const int r0 = 2 * k;
@@ -234,7 +233,7 @@ __device__ __noinline__ void grid_sync(unsigned* bar, unsigned long long* word, 
     __syncthreads();
 }
 
-template <int TQ, int TZ, int TO>
+template <int TQ, int TZ, int TO, int NJ, int T>
 __global__ void __launch_bounds__(kAdaThreads, 1) k_mid_ada(const __grid_constant__ AdaArgs p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     namespace gu = gdn_unfused;
@@ -243,7 +242,6 @@ __global__ void __launch_bounds__(kAdaThreads, 1) k_mid_ada(const __grid_constan
     constexpr int GS0 = dtc_smem<TQ>() > dtc_smem<TZ>() ? dtc_smem<TQ>() : dtc_smem<TZ>();
     constexpr int GS = GS0 > dtc_smem<TO>() ? GS0 : dtc_smem<TO>();
     const int tid = threadIdx.x, b = blockIdx.x, G = gridDim.x, grp = tid >> 7, gt = tid & 127;
-    const int T = p.T;
     const DecRecArgs& a = p.rec;
     const int ZV = gu::S * a.h_v;
     const BarGroup gsync{1 + grp};
@@ -264,21 +262,21 @@ __global__ void __launch_bounds__(kAdaThreads, 1) k_mid_ada(const __grid_constan
     } else {
         const int nab = (2 * a.h_v + 1) / 2;
         for (int k = (gt >> 6) * G + b; k < nab; k += 2 * G)
-            gu::ab_rows_unrolled<kVerifyMaxT, kAbNJ>(k, gt & 63, a.x, a.w_alpha, a.w_beta, a.dt, a.ssm_a, a.gate, a.beta,
+            gu::ab_rows_unrolled<kVerifyMaxT, NJ>(k, gt & 63, a.x, a.w_alpha, a.w_beta, a.dt, a.ssm_a, a.gate, a.beta,
                                                      a.n_embd, a.h_v, T);
     }
     if (p.z_dtc == 0) {
         // dealt from the last warp down: the second pass falls on the fourth group (alpha/beta ends early) and the third
         const int k0 = (kAdaThreads / 32 - 1 - (tid >> 5)) * G + b, ks = (kAdaThreads / 32) * G, lane = tid & 31;
         switch (T) {
-            case 1: zq_rows<TZ, 1>(k0, ks, p.wz, p.xq, p.z, ZV, lane); break;
-            case 2: zq_rows<TZ, 2>(k0, ks, p.wz, p.xq, p.z, ZV, lane); break;
-            case 3: zq_rows<TZ, 3>(k0, ks, p.wz, p.xq, p.z, ZV, lane); break;
-            case 4: zq_rows<TZ, 4>(k0, ks, p.wz, p.xq, p.z, ZV, lane); break;
-            case 5: zq_rows<TZ, 5>(k0, ks, p.wz, p.xq, p.z, ZV, lane); break;
-            case 6: zq_rows<TZ, 6>(k0, ks, p.wz, p.xq, p.z, ZV, lane); break;
-            case 7: zq_rows<TZ, 7>(k0, ks, p.wz, p.xq, p.z, ZV, lane); break;
-            default: zq_rows<TZ, 8>(k0, ks, p.wz, p.xq, p.z, ZV, lane); break;
+            case 1: zq_rows<TZ, 1, NJ>(k0, ks, p.wz, p.xq, p.z, ZV, lane); break;
+            case 2: zq_rows<TZ, 2, NJ>(k0, ks, p.wz, p.xq, p.z, ZV, lane); break;
+            case 3: zq_rows<TZ, 3, NJ>(k0, ks, p.wz, p.xq, p.z, ZV, lane); break;
+            case 4: zq_rows<TZ, 4, NJ>(k0, ks, p.wz, p.xq, p.z, ZV, lane); break;
+            case 5: zq_rows<TZ, 5, NJ>(k0, ks, p.wz, p.xq, p.z, ZV, lane); break;
+            case 6: zq_rows<TZ, 6, NJ>(k0, ks, p.wz, p.xq, p.z, ZV, lane); break;
+            case 7: zq_rows<TZ, 7, NJ>(k0, ks, p.wz, p.xq, p.z, ZV, lane); break;
+            default: zq_rows<TZ, 8, NJ>(k0, ks, p.wz, p.xq, p.z, ZV, lane); break;
         }
     }
     grid_sync(p.bar, p.word, __LINE__);
@@ -294,7 +292,7 @@ __global__ void __launch_bounds__(kAdaThreads, 1) k_mid_ada(const __grid_constan
     // ======== recurrence + gated norm, one value head per CTA, then the head's q8_1 blocks
     for (int head = b; head < a.h_v; head += G) {
         gu::step_norm_head(head, tid & (gu::S - 1), tid / gu::S, const_cast<float*>(a.state), a.h, a.C, a.gate, a.beta,
-                           a.z, a.gamma, a.eps, a.y, a.h_k, a.h_v, T, false, 0);
+                           a.z, a.gamma, a.eps, a.y, a.h_k, a.h_v, T, p.in_place != 0 && T == 1, 0);
         __syncthreads();   // the head's output rows are written
         const int lane = tid & 31;
         for (int k = tid >> 5; k < T * (gu::S / 32); k += kAdaThreads / 32) {
@@ -303,6 +301,17 @@ __global__ void __launch_bounds__(kAdaThreads, 1) k_mid_ada(const __grid_constan
         }
     }
     grid_sync(p.bar, p.word, __LINE__);
+    // a one-row window that keeps its row in place: the conv history after it ([h1, h2, x0]), once every conv and
+    // recurrence reader is past the barrier
+    if (p.in_place != 0 && T == 1) {
+        float* hist = const_cast<float*>(a.state) + (size_t) gu::S * a.h_v * gu::S;
+        for (int ch = b * kAdaThreads + tid; ch < a.C; ch += G * kAdaThreads) {
+            const float h1 = hist[(size_t) ch * 3 + 1], h2 = hist[(size_t) ch * 3 + 2];
+            hist[(size_t) ch * 3] = h1;
+            hist[(size_t) ch * 3 + 1] = h2;
+            hist[(size_t) ch * 3 + 2] = a.qkv[ch];
+        }
+    }
     // ======== the output projection
     if (grp < kAdaDtc)
         dense_tc_block<TO, 3, 1, 1>(grp * G + b, G * kAdaDtc, gsm, p.wo, static_cast<const uint8_t*>(a.yq), p.bo, ZV,
@@ -313,13 +322,30 @@ __global__ void __launch_bounds__(kAdaThreads, 1) k_mid_ada(const __grid_constan
 }
 
 using AFn = void (*)(AdaArgs);
-// the type triples with an instance (all three projections of one type)
-AFn ada_pick(int q, int z, int o) {
-    if (q == 8 && z == 8 && o == 8) return k_mid_ada<8, 8, 8>;
-    if (q == 14 && z == 14 && o == 14) return k_mid_ada<14, 14, 14>;
+// the instances by window width, one per row count: the row loops and arrays take T at compile time
+template <int TQ, int TZ, int TO, int NJ>
+AFn ada_pick_t(int T) {
+    switch (T) {
+        case 1: return k_mid_ada<TQ, TZ, TO, NJ, 1>;
+        case 2: return k_mid_ada<TQ, TZ, TO, NJ, 2>;
+        case 3: return k_mid_ada<TQ, TZ, TO, NJ, 3>;
+        case 4: return k_mid_ada<TQ, TZ, TO, NJ, 4>;
+        case 5: return k_mid_ada<TQ, TZ, TO, NJ, 5>;
+        case 6: return k_mid_ada<TQ, TZ, TO, NJ, 6>;
+        case 7: return k_mid_ada<TQ, TZ, TO, NJ, 7>;
+        default: return k_mid_ada<TQ, TZ, TO, NJ, 8>;
+    }
+}
+// the type triples with an instance (all three projections of one type); nj: the row width in units of 256 values
+// (8 at 2048, 10 at 2560): the 2048-wide shape has the all-Q8_0 triple only
+AFn ada_pick(int q, int z, int o, int nj, int T) {
+    if (T < 1 || T > kMidChainMaxT) return nullptr;
+    if (q == 8 && z == 8 && o == 8) return nj == 8 ? ada_pick_t<8, 8, 8, 8>(T) : nj == 10 ? ada_pick_t<8, 8, 8, 10>(T) : nullptr;
+    if (q == 14 && z == 14 && o == 14 && nj == 10) return ada_pick_t<14, 14, 14, 10>(T);
     return nullptr;
 }
 int ada_smem(int q) { return kAdaDtc * (q == 8 ? dtc_smem<8>() : dtc_smem<14>()); }
+int ada_nj(int n_embd) { return n_embd == 2048 ? 8 : n_embd == 2560 ? 10 : 0; }
 
 struct AdaDev {
     bool checked = false, ok = false, ada = false;
@@ -352,6 +378,7 @@ void mid_chain_ada_enable(bool on, bool z_dense_tc) {
     g_ada_z_dtc = z_dense_tc;
 }
 
+bool mid_ada_arch() { return ada_dev().ada; }
 bool mid_ada_device() { return g_ada_on && ada_dev().ada; }
 
 void mid_ada_init() {
@@ -367,9 +394,9 @@ void mid_ada_init() {
     }
     wait_abort_init();
     bool ok = cudaMalloc((void**) &d.bar, 8) == cudaSuccess && cudaMemset(d.bar, 0, 8) == cudaSuccess;
-    for (const int t : {8, 14}) {
-        if (!ok) break;
-        const AFn f = ada_pick(t, t, t);
+    for (const int t : {8, 14}) for (const int nj : {8, 10}) for (int T = 1; ok && T <= kMidChainMaxT; ++T) {
+        const AFn f = ada_pick(t, t, t, nj, T);
+        if (f == nullptr) continue;
         int occ = 0;
         ok = optin >= ada_smem(t) &&
              cudaFuncSetAttribute((const void*) f, cudaFuncAttributeMaxDynamicSharedMemorySize, ada_smem(t)) == cudaSuccess &&
@@ -382,7 +409,8 @@ void mid_ada_init() {
         basalt::log::error("basalt", "mid_chain_ada: FATAL: kernel initialisation failed (%s)", cudaGetErrorString(cudaGetLastError()));
         std::exit(1);
     }
-    basalt::log::info("basalt", "mid_chain: sm_89 kernel, %d CTAs of %d threads", d.ctas, kAdaThreads);
+    basalt::log::info("basalt", "mid_chain: sm_89 kernel, %d CTAs of %d threads, z on %s (--exp mid_ada=0 runs the separate kernels)",
+                      d.ctas, kAdaThreads, g_ada_z_dtc ? "dense_tc" : "native_mmvq");
 }
 
 bool mid_ada_supported(const MidChainArgs& a) {
@@ -395,12 +423,13 @@ bool mid_ada_supported(const MidChainArgs& a) {
     };
     // dense_tc's own choice for these shapes is the <3, 1, 1> persistent block: the output projection's 160 tiles
     // are not fewer than the SMs
-    return d.ok && ada_pick(a.type_q, a.type_z, a.type_o) != nullptr && a.stamps == nullptr && a.T >= 1 &&
+    const int nj = ada_nj((int) r.n_embd);
+    return d.ok && nj != 0 && ada_pick(a.type_q, a.type_z, a.type_o, nj, a.T) != nullptr && a.stamps == nullptr && a.T >= 1 &&
            a.T <= kMidChainMaxT && a.T <= kVerifyMaxT && a.ctas >= 0 && a.ctas <= d.ctas && d.ctas <= 160 &&
            al(a.wq, 4) && al(a.wz, 4) && al(a.wo, 4) && al(a.xq, 4) && al(a.bo, 4) && al(r.x, 16) && al(r.qkv, 4) &&
            al(r.z, 4) && al(r.h, 4) && al(r.gate, 4) && al(r.beta, 4) && al(r.y, 4) && al(r.yq, 4) && al(r.state, 4) &&
            al(r.conv_w, 4) && al(r.w_alpha, 16) && al(r.w_beta, 16) && al(r.dt, 4) && al(r.ssm_a, 4) && al(r.gamma, 4) &&
-           r.n_embd == 32 * 8 * kAbNJ && r.h_k > 0 && r.h_v % r.h_k == 0 && r.C == (2 * r.h_k + r.h_v) * gdn_unfused::S &&
+           r.n_embd == 256 * nj && r.h_k > 0 && r.h_v % r.h_k == 0 && r.C == (2 * r.h_k + r.h_v) * gdn_unfused::S &&
            r.nk == 0 && apart(a.xq, (size_t) a.T * (r.n_embd / 32) * kQ81, r.yq,
                               (size_t) a.T * (r.h_v * gdn_unfused::S / 32) * kQ81);
 }
@@ -412,7 +441,6 @@ void mid_ada(const MidChainArgs& a, void* stream) {
         std::exit(1);
     }
     AdaArgs p{};
-    p.T = a.T;
     p.x = a.rec.x;
     p.xq = static_cast<uint8_t*>(const_cast<void*>(a.xq));
     p.wq = static_cast<const uint8_t*>(a.wq);
@@ -426,10 +454,11 @@ void mid_ada(const MidChainArgs& a, void* stream) {
     p.word = wait_abort_device_word();
     p.pair_only = a.pair_only ? 1 : 0;
     p.z_dtc = g_ada_z_dtc ? 1 : 0;
+    p.in_place = a.in_place && a.T == 1 ? 1 : 0;
     // the first launch of a graph clears the barrier (a launch that gave up a wait leaves it mid-count)
     if (a.ord == 0) cudaMemsetAsync(d.bar, 0, 8, (cudaStream_t) stream);
     const int g = a.ctas > 0 ? a.ctas : d.ctas;
-    ada_pick(a.type_q, a.type_z, a.type_o)<<<g, kAdaThreads, (size_t) ada_smem(a.type_q), (cudaStream_t) stream>>>(p);
+    ada_pick(a.type_q, a.type_z, a.type_o, ada_nj((int) a.rec.n_embd), a.T)<<<g, kAdaThreads, (size_t) ada_smem(a.type_q), (cudaStream_t) stream>>>(p);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "mid_chain_ada: %s", cudaGetErrorString(e));

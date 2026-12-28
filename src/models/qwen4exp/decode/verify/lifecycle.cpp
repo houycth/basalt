@@ -354,9 +354,16 @@ void Verifier::prepare_device() {
     basalt::kernels::fused_gr_check();   // once per card: which bitwise-equal hyper-connection read runs there
     basalt::kernels::hc_fused_init();
     basalt::kernels::wait_abort_init();
-    const int mid_ada = exp_flag("mid_ada", 1);   // 0 the separate kernels, 2 the mid chain with z on dense_tc
-    basalt::kernels::mid_chain_ada_enable(mid_ada == 1 || mid_ada == 2, mid_ada == 2);
+    // 0 the separate kernels, 2 the mid chain with z on dense_tc; the 2048-wide shape's unfused path puts z on dense_tc
+    // (dense_proj's mask), so there the mid chain matches it with z on dense_tc too.  The 2048-wide kernel is opt-in:
+    // its ABBA on the 34-SM card showed tail waits with the persistent grid and no ms/w gain over the separate kernels.
+    const bool a3b = basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape;
+    const int mid_ada = exp_flag("mid_ada", a3b ? 0 : 1);
+    const bool z_dtc = mid_ada == 2 || (mid_ada == 1 && a3b);
+    basalt::kernels::mid_chain_ada_enable(mid_ada == 1 || mid_ada == 2, z_dtc);
     basalt::kernels::mid_chain_init();
+    if (basalt::kernels::mid_ada_arch() && !basalt::kernels::mid_ada_device())
+        basalt::log::info("basalt verify", "mid_chain ada: off (--exp mid_ada=%d; 0 runs the separate kernels)", mid_ada);
     basalt::kernels::hc_read_ada_enable(exp_flag("hc_ada", 1) != 0);   // 0 hc8_gr's three kernels on 8.9
     basalt::kernels::hc_read_ada_init();
     {   // dense_sk_q8 on sm_89: the switch is read here, the capability query warmed now (outside any graph capture)

@@ -48,6 +48,9 @@ constexpr int kMidStampCtas = 170, kMidStampPts = 24;
 /// projection triples.  z_dense_tc: z through dense_tc's blocks instead of native_mmvq's arithmetic (the bits of the
 /// sequence with z on dense_tc).
 void mid_chain_ada_enable(bool on, bool z_dense_tc);
+/// Whether the current device is compute capability 8.9/8.6 (where the sm_89 kernel applies) and whether it is enabled.
+bool mid_ada_arch();
+bool mid_ada_device();
 /// Allocate the kernel's scratch on the current device (outside a stream capture, once).
 void mid_chain_init();
 /// Load the kernel for a layer width and projection type triple on the current device, every window width (stamps: the
