@@ -197,6 +197,17 @@ bool parity(const Case& c, cudaStream_t s) {
         return false;
     cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
     cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+    bool q8_supported_ok = true;
+    if (c.type == 8) {   // the wide Q8_0 window predicate itself: on sm_89 (and sm_90+) a T=16 call must be let through
+        int major = 0, minor = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0);
+        const bool expect = major >= 9 || (major == 8 && minor == 9);
+        const bool got = basalt::kernels::dense_sk_q8_supported(c.n_in, 16, c.n_out, 0, dw, nullptr, xq);
+        std::printf("   %s dense_sk_q8_supported(n_in %d, T=16): %s (expected %s on sm_%d%d)\n", c.name, c.n_in,
+                    got ? "true" : "false", expect ? "true" : "false", major, minor);
+        q8_supported_ok = (got == expect);
+    }
     const auto lay = basalt::kernels::dense_tc_layout(c.type, c.n_in, c.n_out, dw);
     // IQ3_S below 9.0 has no dense_tc path (the one-tile form needs bulk copies): the engine leaves it to native_mmvq
     if (c.type == 21 && lay == basalt::kernels::DenseTcLayout::none) {
@@ -331,7 +342,7 @@ bool parity(const Case& c, cudaStream_t s) {
             cudaFree(dw4);
         }
         const bool k = nonfinite == 0 && rd < 1e-5 && tmax < 1e-4 * mx && pos_bits == 0 && off4_bits == 0 &&
-                       off4_layout_ok;
+                       off4_layout_ok && q8_supported_ok;
         if (c.type == 21)
             std::printf("   %s float64: max|d| %.3e  max|d|/max|ref| %.3e  dense_tc rms %.3e  native_mmvq rms %.3e  "
                         "worst |d| over all T %.3e  pos/off4 diff %lld/%lld  %s\n",

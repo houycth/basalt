@@ -29,7 +29,7 @@ constexpr int kMmaBias = 0x4B400000;
 
 enum Q8Tree { kTreeTile = 0, kTreeOne = 1, kTreeS1 = 2, kTreeS2 = 3 };
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void mma_s8(int (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
                                        uint32_t b1) {
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
@@ -99,7 +99,7 @@ __global__ void __launch_bounds__(32 * WM * WN)
 dense_sk_q8_mma_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, int n0,
                        const uint8_t* __restrict__ w1, float* __restrict__ y1, int n1,
                        const uint8_t* __restrict__ x, int n_in, int ncols) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int NT = 32 * WM * WN;
     constexpr int TM = BM / WM, TN = BN / WN, MI = TM / 16, NI = TN / 8;
     constexpr int Q = TREE == kTreeOne ? 6 : (TREE == kTreeS1 ? 1 : 2);
@@ -359,25 +359,37 @@ void dispatch_q8_tree(const void* w0, float* y0, int n0, const void* w1, float* 
     }
 }
 
+// The sm_89 switch: default on (--exp dense_sk_q8_ada=0 falls back to the 8-column tiling on sm_89 only; sm_90+ is
+// untouched). The switch is read on every call, the architecture only once per device.
+std::atomic<bool> g_ada_on{true};
+
 }  // namespace
+
+void dense_sk_q8_ada_enable(bool on) { g_ada_on.store(on, std::memory_order_relaxed); }
+
+int dense_sk_q8_ada_class() noexcept {
+    static std::atomic<signed char> known[64];   // per device: 0 unknown, 1 sm_90+, 2 exactly sm_89, -1 no
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return -1; }
+    signed char k = known[dev].load(std::memory_order_acquire);
+    if (k == 0) {
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return -1;
+        }
+        k = major >= 9 ? 1 : (major == 8 && minor == 9 ? 2 : -1);
+        known[dev].store(k, std::memory_order_release);
+    }
+    return (int) k;
+}
 
 bool dense_sk_q8_supported(int n_in, int ncols, int n_out0, int n_out1, const void* w0, const void* w1,
                            const void* x) noexcept {
-    // the MMA kernel's body is compute capability 9.0+ (below it compiles to __trap()): never dispatch it there
-    static std::atomic<signed char> known[64];   // per device: 0 unknown, 1 yes, -1 no
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
-    signed char k = known[dev].load(std::memory_order_acquire);
-    if (k == 0) {
-        int major = 0;
-        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return false;
-        }
-        k = major >= 9 ? 1 : -1;
-        known[dev].store(k, std::memory_order_release);
-    }
-    if (k < 0) return false;
+    // the MMA kernel's body is compute capability 8.0+ (below it compiles to __trap()); sm_89 is gated by the switch
+    const int k = dense_sk_q8_ada_class();
+    if (k < 0 || (k == 2 && !g_ada_on.load(std::memory_order_relaxed))) return false;
     return n_in > 0 && n_in % 512 == 0 && ncols > 8 && ncols <= 65535 * 32 && n_out0 >= 1 &&
            (w1 == nullptr || n_out1 >= 1) && w0 != nullptr && ((uintptr_t) w0 & 15) == 0 &&
            (w1 == nullptr || ((uintptr_t) w1 & 15) == 0) && x != nullptr && ((uintptr_t) x & 15) == 0;

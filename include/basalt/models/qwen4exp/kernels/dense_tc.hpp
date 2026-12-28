@@ -70,6 +70,11 @@ void dense_sk_half(const void* w, float* y, int n_out, const void* x_q8_1, int n
 /// bit for bit.  w1 null: one matrix.
 bool dense_sk_q8_supported(int n_in, int ncols, int n_out0, int n_out1, const void* w0, const void* w1,
                            const void* x) noexcept;
+/// The sm_89 wide Q8_0 window switch (default on): `dense_sk_q8_ada=0` (--exp) falls back to the 8-column tiling on
+/// sm_89 only; sm_90+ is unaffected.
+void dense_sk_q8_ada_enable(bool on);
+/// The current device's Q8_0 wide-window class: 1 sm_90+, 2 exactly sm_89, -1 not supported (no attribute query once known).
+int dense_sk_q8_ada_class() noexcept;
 void dense_sk_q8(DenseTcLayout layout, const void* w0, float* y0, int n_out0, const void* w1, float* y1, int n_out1,
                  const void* x_q8_1, int n_in, int ncols, void* stream);
 

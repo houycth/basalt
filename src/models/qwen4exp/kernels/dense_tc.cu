@@ -326,7 +326,7 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
         dense_sk(w, y, n_out, nullptr, nullptr, 0, x, n_in, ncols, stream);
         return;
     }
-    if (type == 8 && ncols > kMaxCols && tc_bulk_ok() && dense_sk_q8_supported(n_in, ncols, n_out, 0, w, nullptr, x)) {
+    if (type == 8 && ncols > kMaxCols && dense_sk_q8_supported(n_in, ncols, n_out, 0, w, nullptr, x)) {
         const DenseTcLayout lay = layout_of<8>(w, n_in, n_out);
         if (lay != DenseTcLayout::one || ncols > 16) {
             dense_sk_q8(lay, w, y, n_out, nullptr, nullptr, 0, x, n_in, ncols, stream);

@@ -20,6 +20,7 @@
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
+#include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_read_ada.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
@@ -358,6 +359,20 @@ void Verifier::prepare_device() {
     basalt::kernels::mid_chain_init();
     basalt::kernels::hc_read_ada_enable(exp_flag("hc_ada", 1) != 0);   // 0 hc8_gr's three kernels on 8.9
     basalt::kernels::hc_read_ada_init();
+    {   // dense_sk_q8 on sm_89: the switch is read here, the capability query warmed now (outside any graph capture)
+        const bool q8_ada = exp_flag("dense_sk_q8_ada", 1) != 0;
+        basalt::kernels::dense_sk_q8_ada_enable(q8_ada);
+        const void* const aligned = reinterpret_cast<const void*>(uintptr_t{16});
+        (void) basalt::kernels::dense_sk_q8_supported(512, 16, 1, 0, aligned, nullptr, aligned);
+        static std::atomic<bool> noted{false};
+        if (!noted.exchange(true, std::memory_order_relaxed)) {
+            const int cls = basalt::kernels::dense_sk_q8_ada_class();
+            const bool active = cls == 1 || (cls == 2 && q8_ada);
+            basalt::log::info("basalt verify", "dense_sk_q8 wide Q8_0 window: %s on this device (%s; --exp dense_sk_q8_ada=%d)",
+                              active ? "on" : "off", cls == 2 ? "sm_89" : cls == 1 ? "sm_90+" : "not supported",
+                              q8_ada ? 1 : 0);
+        }
+    }
 }
 
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
