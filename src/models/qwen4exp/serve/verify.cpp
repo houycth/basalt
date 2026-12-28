@@ -395,8 +395,12 @@ int Engine::capture_windows() {
 
     ver.graph_room = [this](uint64_t bytes, std::string& e) { return graph_room(bytes, e); };
     ver_b.graph_room = [this](uint64_t bytes, std::string& e) { return graph_room(bytes, e); };
-    // every solo window width's graph is captured before READY, not by the first request that needs it
-    if (o.serve && stages.empty() && !ver.warm_graphs(err)) {
+    // every solo window width's graph is captured before READY, not by the first request that needs it. In pooled mode
+    // (any slot sessions) the home session's solo set is never executed: warm_solo_graphs() captures slot 0's view set
+    // directly, and if warm_solo_graphs cannot enter (adapter/peer checks) the first request captures its set on demand
+    // through solo_enter - correctness is unaffected, only the first request pays the capture. A start without slots
+    // (or one whose slots did not fit and fell back to solo) keeps the home set.
+    if (o.serve && stages.empty() && bslot_ss.empty() && !ver.warm_graphs(err)) {
         basalt::log::error("basalt serve", "capturing the verify windows failed: %s", err.c_str());
         return 1;
     }

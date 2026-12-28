@@ -271,6 +271,11 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
                     sp.q_n = dflash2.config().top_k;
                 }
             }
+            // a list longer than the narrow kernels keep needs the wide sampler's buffers before any graph capture
+            // of a window that samples it (greedy and lists up to 64 never borrow)
+            if (!sp.greedy && basalt::kernels::sampler_list_len(sp.top_k, (int) n_vocab) > basalt::kernels::kSamplerNarrowMax &&
+                !ensure_wide_sampler(e))
+                return false;
             ch.v0->set_slot_sampling(s.b_, sp);
             if (g.adapters != nullptr) ch.v0->set_slot_adapter(s.b_, adapter_of(s.b_));
         }

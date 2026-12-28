@@ -151,7 +151,7 @@ int main() {
     la.k = g.n_expert_used;
     la.max_cells = 32768;
     la.serve = true;
-    la.slot0_is_solo = true;
+    la.pooled_slots = true;
     la.prompt_reads = true;
     la.window_slots = 4;
     la.checkpoint_layers = g.n_layers;
@@ -161,6 +161,12 @@ int main() {
     const generate::LateBytes sized = generate::late_bytes(la, 32, budget, false), held = generate::late_bytes(la, 32, budget, true);
     check(budget == 32ull * (22ull << 20), "the graph budget: 22 MiB for each of 32 rows' counts");
     check(sized.batch_graphs == budget && held.batch_graphs == 32 * models::qwen4exp::serve::kBatchGraphBytes, "sized at the budget, held as taken");
+    check(sized.solo_graphs == models::qwen4exp::serve::kSoloGraphBytes, "one solo graph set (pooled mode skips the home set)");
+    check(sized.first > models::qwen4exp::serve::kPromptLateBytes, "non-elastic KV reserves the wide sampler upfront");
+    la.elastic_kv = true;
+    const generate::LateBytes elastic = generate::late_bytes(la, 32, budget, false);
+    check(elastic.first == models::qwen4exp::serve::kPromptLateBytes, "elastic KV defers the wide sampler to graph_room");
+    la.elastic_kv = false;
     check(sized.windows == generate::window_bytes(la, 32) && sized.windows > 0, "the windows' buffers at the rows");
     check(sized.checkpoint == core::conversation_checkpoint_bytes(g, 0, g.n_layers) + core::kRunningHeadBytes, "the spare running state");
     check(sized.pin_map == core::pin_mapping_bytes(la.pinned), "the locked memory's mapping");

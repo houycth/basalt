@@ -700,7 +700,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // (late_bytes.hpp), at the window rows the start picks from the memory free when it sizes its cache, or the bound
     // an explicit partial cache on one card gives them (explicit_partial_window_rows)
     const bool slot_windows = o.batch > 0 && cli::kv_has_batch_kernels(ask.kv, (int) o.kv_resident);
-    const bool batch_windows = o.serve && o.batch >= 2 && !split;
+    // pooled slots on one card: batch kernels and slot sessions (the runtime turns flag is the same condition)
+    const bool pooled_slots = slot_windows && !split;
+    const bool batch_windows = o.serve && o.batch >= 2 && pooled_slots;
     generate::LateAsk la;
     la.g = &g;
     la.head = &head_form;
@@ -709,7 +711,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     la.max_cells = want;
     la.serve = o.serve;
     la.one_card = !split;
-    la.slot0_is_solo = o.batch > 0 && !split;
+    la.pooled_slots = pooled_slots;
+    // runtime ensure_wide_sampler borrows only when kv_floor > 0 && stages.empty() (!split here)
+    la.elastic_kv = kv_floor_elastic > 0 && !split;
     la.mtp = mtp_on;
     la.prompt_reads = r.prefill_chunk > 0;
     la.window_slots = slot_windows ? sessions : 0;

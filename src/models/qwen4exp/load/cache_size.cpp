@@ -43,7 +43,6 @@ int cache_size(Context& context) {
     auto& kv_floor = *context.kv_floor;
     auto& bslot_ss = *context.bslot_ss;
     auto& slot_kv_cuda0 = *context.slot_kv_cuda0;
-    auto& slot0_is_solo = *context.slot0_is_solo;
     auto& n_vocab = *context.n_vocab;
     auto& native_head = *context.native_head;
     auto& mtp_head = *context.mtp_head;
@@ -199,8 +198,12 @@ int cache_size(Context& context) {
             ((o.serve && *context.dm_on && native_head.loaded())
                  ? (int64_t) basalt::core::DmtpDrafter::bind_bytes(*context.dmtp_config, context.srcs->mtp_draft_vocab, g.n_embd,
                                                                    head_form, n_vocab) : 0);
-        const bool batch_windows = o.serve && o.batch >= 2 && slot0_is_solo;
-        const bool slot_windows = !bslot_ss.empty() && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
+        // Pooled slots: the slot sessions exist on this card and this KV runs the batch kernels (not taking turns).
+        // The same predicate as the runtime (turns = slots but no batch kernels); a start whose slots did not fit has
+        // bslot_ss empty here and sizes as the non-pooled start it is.
+        const bool pooled_slots = !bslot_ss.empty() && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
+        const bool batch_windows = o.serve && o.batch >= 2 && pooled_slots;
+        const bool slot_windows = pooled_slots;
         LateAsk la;
         la.g = &g;
         la.head = native_head.loaded() ? &head_form : nullptr;
@@ -209,7 +212,9 @@ int cache_size(Context& context) {
         la.max_cells = ss.qsa_states[ss.qsa_primary()].max_cells;
         la.serve = o.serve;
         la.one_card = stages.empty();
-        la.slot0_is_solo = slot0_is_solo;
+        la.pooled_slots = pooled_slots;
+        // ensure_wide_sampler borrows through graph_room only when kv_floor > 0 && stages.empty()
+        la.elastic_kv = kv_floor > 0 && stages.empty();
         la.mtp = *context.mtp_on;
         la.prompt_reads = o.prefill_chunk > 0;
         la.window_slots = slot_windows ? (int) bslot_ss[0].size() : 0;

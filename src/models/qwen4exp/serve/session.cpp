@@ -286,7 +286,7 @@ Result Session::decode_window(const basalt::model::DecodeRequest& r) {
     if (r.pos == 0) bind_gen();
     if (r.pos > 0) { if (const Result pr = e_.privatize_slot(b_, r.pos); !pr.ok()) return pr; }
     if (const Result br = e_.ensure_slot_backed(b_, r.pos + r.n_tokens); !br.ok()) return br;
-    if (!e_.slot_windows(&self, &r, 1, err)) return {Status::Error, err};
+    if (!e_.slot_windows(&self, &r, 1, err)) return {e_.kv_short ? Status::Refused : Status::Error, err};
     if (r.row_tokens != nullptr) std::copy(e_.chain(0).out, e_.chain(0).out + r.n_tokens, r.row_tokens);
     if (r.next_token != nullptr) *r.next_token = e_.chain(0).out[r.n_tokens - 1];
     if (r.logits != nullptr && !e_.ver.copy_logits(r.n_tokens - 1, r.logits)) return {Status::Error, "qwen4exp: the logits read failed"};

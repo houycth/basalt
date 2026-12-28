@@ -593,6 +593,10 @@ private:
     static constexpr uint64_t kHostPlannedWarmBytes = 64ull << 20;
     void warm_host_planned_graphs();
     void warm_solo_graphs();
+    /// The wide sampler's buffers (top_k 0 or above 64), reserved on first use. With the elastic KV on one card each
+    /// chain borrows its own bytes from the cache tail first (graph_room); per-chain ready flags, so chain B never
+    /// reuses chain A's borrow. Logs one info line with the bytes and whether the cache shrank.
+    bool ensure_wide_sampler(std::string& e);
     /// The block drafter's commit kernels' first launch inside a live window wedges a turns/solo start: under the
     /// default lazy module loading (cli/startup.cpp) that launch loads the window_gemm module — the commit's kernels
     /// are the commit's — this engine's first use of the module on a turns/solo start — and a first launch synchronizes with the context behind the window just launched (the
@@ -717,6 +721,9 @@ private:
     std::atomic<bool> read_others_{false};   ///< the prompt read now is a slot's while other slots decode: its windows are batch windows
     bool solo_off_ = false;
     bool solo_short_noted_ = false;   ///< the first solo graph set found no room, said once
+    bool wide_sampler_ready_ = false;     ///< chain A's verifier holds the wide sampler's buffers
+    bool wide_sampler_ready_b_ = false;   ///< chain B's verifier holds its own (per-chain ready)
+    bool wide_sampler_noted_ = false;     ///< the first successful ensure logged its line
     basalt::model::Result solo_kept(int keep);
     basalt::model::Result solo_draft(int32_t anchor, int64_t pos, int n);
     basalt::model::Result solo_draft_block(int32_t anchor, int64_t pos);

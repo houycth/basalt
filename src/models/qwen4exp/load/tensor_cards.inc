@@ -105,7 +105,7 @@ void tensor_cards(const model::MemoryAsk& ask, const Options& o, const PlanPack&
         a.k = g.n_expert_used;
         a.max_cells = want;
         a.serve = true;
-        a.slot0_is_solo = o.batch > 0;
+        a.pooled_slots = windows;   // tensor mode has no elastic KV (floor 0): wide sampler stays in first
         a.mtp = !rank && mtp;
         a.prompt_reads = o.prefill_chunk > 0;
         a.window_slots = windows ? sessions : 0;
@@ -120,7 +120,7 @@ void tensor_cards(const model::MemoryAsk& ask, const Options& o, const PlanPack&
         }
         // CUDA0 picks the shared window and budgets captures before charging the
         // checkpoint mapping, the other slots' rings and per-expert padding.
-        const bool batch_windows = !rank && o.batch >= 2 && a.slot0_is_solo;
+        const bool batch_windows = !rank && o.batch >= 2 && a.pooled_slots;
         const int64_t available = (int64_t) before_experts - (int64_t) c.reserve;
         uint64_t graphs = 0;
         if (!rank && o.expert_cache <= 0) {   // 0 is auto too

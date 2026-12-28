@@ -46,6 +46,8 @@ int64_t Engine::tracked_kv_vram(int side) const {
         for (const auto& slot : bslot_ss[0])
             if (slot.get() != &ss) bytes += basalt::core::session_kv_unique_mapped_bytes(*slot, seen);
     bytes += (uint64_t) ver.solo_set_count() * kSoloGraphBytes + ver.batch_graph_charge();
+    if (wide_sampler_ready_) bytes += basalt::kernels::sampler_wide_bytes((int) n_vocab);
+    if (wide_sampler_ready_b_) bytes += basalt::kernels::sampler_wide_bytes((int) n_vocab);
     bytes += repro_prompt_bytes_.load();
     if (df_on) {
         const uint64_t gran = std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
@@ -919,6 +921,34 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
             regrow_due_ = true;
             return false;
         }
+    }
+    return true;
+}
+
+// Wide sampler (top_k 0 or >64) on first use; with elastic KV on one card each chain borrows its own bytes from the
+// cache tail first (&ss as self: refuse beside resident slots instead of evicting experts, kv_short). A failed reserve
+// after the borrow is not rolled back: graph_room logs its side, the error names the other, regrow recovers.
+bool Engine::ensure_wide_sampler(std::string& e) {
+    const uint64_t need = basalt::kernels::sampler_wide_bytes((int) n_vocab);
+    const int64_t before = xcache.slots();
+    auto one = [&](basalt::core::Verifier& v, bool& ready) -> bool {
+        if (ready) return true;
+        if (kv_floor > 0 && stages.empty() && need > 0 && !graph_room(need, e, "wide sampler", &ss)) return false;
+        if (!v.reserve_wide_sampler(e)) {
+            if (kv_floor > 0 && stages.empty())
+                basalt::log::error("basalt serve", "wide sampler: +%.0f MiB failed (%s); the cache tail may be lent",
+                                   (double) need / 1048576.0, e.c_str());
+            return false;
+        }
+        return ready = true;
+    };
+    if (!one(ver, wide_sampler_ready_) || (pipe_batch_on && !one(ver_b, wide_sampler_ready_b_))) return false;
+    if (!wide_sampler_noted_) {
+        wide_sampler_noted_ = true;
+        const int64_t after = xcache.slots();
+        basalt::log::info("basalt serve", "wide sampler: +%.0f MiB reserved (%s), expert cache %lld -> %lld slots",
+                          (double) need / 1048576.0, after < before ? "cache tail lent" : "no cache shrink",
+                          (long long) before, (long long) after);
     }
     return true;
 }

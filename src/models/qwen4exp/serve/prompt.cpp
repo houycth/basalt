@@ -260,7 +260,7 @@ int Engine::init_prompt() {
                 a0.max_cells = ss.qsa_states[ss.qsa_primary()].max_cells;
                 a0.serve = true;
                 a0.one_card = true;
-                a0.slot0_is_solo = slot0_is_solo;
+                a0.pooled_slots = slot_windows;   // runtime pooled slots (the TP prompt path has no elastic KV: floor 0)
                 a0.mtp = mtp_on;
                 a0.prompt_reads = true;
                 a0.window_slots = slot_windows ? (int) bslot_ss[0].size() : 0;
@@ -268,7 +268,7 @@ int Engine::init_prompt() {
                 const generate::LateBytes lb0 = generate::late_bytes(a0, rows, (uint64_t) o.window_graph_bytes, true);
                 const uint64_t f0 = generate::batch_first_bytes(
                     slot_windows, rows, (uint64_t) o.window_graph_bytes, o.batch,
-                    o.batch >= 2 && slot0_is_solo && df_on ? dflash2.ring_set_bytes() : 0, gran);
+                    o.batch >= 2 && slot_windows && df_on ? dflash2.ring_set_bytes() : 0, gran);
                 post0 = (int64_t) (lb0.held() + lb0.first + f0);
             }
             tp_keep0 = generate::tensor_prompt_headroom(kHeadroom, (int64_t) o.vram_reserve_mib << 20, post0);
@@ -280,7 +280,7 @@ int Engine::init_prompt() {
                 a1.max_cells = tp.ss.qsa_states[tp.ss.qsa_primary()].max_cells;
                 a1.serve = true;
                 a1.one_card = true;
-                a1.slot0_is_solo = slot0_is_solo;
+                a1.pooled_slots = slot_windows;
                 a1.prompt_reads = true;
                 a1.window_slots = slot_windows ? (int) tp.bslot_ss.size() : 0;
                 const generate::LateBytes lb1 = generate::late_bytes(a1, rows, (uint64_t) o.window_graph_bytes, true);

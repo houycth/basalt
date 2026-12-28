@@ -40,8 +40,12 @@ LateBytes late_bytes(const LateAsk& a, int rows, uint64_t graph_budget, bool tak
     if (a.prompt_reads) b.first += serve::kPromptLateBytes;
     if (a.one_card) {
         b.hist = serve::kHistSlots * sizeof(int32_t);
-        b.solo_graphs = serve::kSoloGraphBytes * (a.slot0_is_solo ? 2 : 1);
-        b.first += basalt::kernels::sampler_wide_bytes((int) a.n_vocab);
+        // One solo graph set either way: a pooled start captures slot 0's view set (warm_solo_graphs) and skips the home
+        // session's warm_graphs() set; a start that fell back to no slots captures the home set and no view set.
+        b.solo_graphs = serve::kSoloGraphBytes;
+        // Elastic KV borrows the wide sampler's bytes from the cache tail on demand (ensure_wide_sampler -> graph_room);
+        // any other cache cannot shrink and must hold them from the start.
+        if (!a.elastic_kv) b.first += basalt::kernels::sampler_wide_bytes((int) a.n_vocab);
     }
     if (a.mtp) b.draft_graphs = serve::kDraftGraphBytes;
     if (a.checkpoint_layers > 0)
