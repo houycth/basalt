@@ -155,12 +155,15 @@ int Engine::init_prompt() {
             }
         }
         if (chunk > 0) {
-            if (o.prefill_auto)
+            if (o.prefill_auto) {
                 // the resolved ring: a chunk under stream_all_min() gets the staging slots and those for copies
                 // ahead of its routing.  This is what `init` lays out, and what the INFO line reports to the Monitor tab.
-                basalt::log::info("basalt serve", "prompt chunk auto: %lld tokens, a %lld-slot ring",
-                             (long long) chunk,
-                             (long long) basalt::prefill::Prefill::ring_slots_for(chunk));
+                const int64_t ceiling_seen = pf_parts.size() > 1 ? std::min<int64_t>(auto_ceiling, kSplitChunkCap) : auto_ceiling;
+                const int64_t slots0 = pf_parts.empty() ? 0 : pf_parts[0].cache->slots();
+                basalt::log::info("basalt serve", "prompt chunk auto: %lld tokens, a %lld-slot ring (ceiling %lld, lends at most %lld%% of %lld slots)",
+                             (long long) chunk, (long long) basalt::prefill::Prefill::ring_slots_for(chunk),
+                             (long long) ceiling_seen, (long long) auto_lend_pct, (long long) slots0);
+            }
             else if (chunk != o.prefill_chunk)
                 basalt::log::info("basalt serve", "prompt chunk %lld -> %lld tokens so its buffers fit in "
                                      "every expert cache", (long long) o.prefill_chunk, (long long) chunk);

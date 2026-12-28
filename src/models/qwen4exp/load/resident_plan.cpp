@@ -116,9 +116,14 @@ int resident_plan(Context& context) {
     const int64_t kMaxAutoChunk = max_auto_prefill_chunk(o.gpus.cards.size(), experts_in_vram, stq_dequant, ex_lay.max_blob);
     const bool integrated = basalt::core::current_device_integrated();
     const bool skip_uma_resident = integrated && experts_in_vram && stages.empty() && !o.resident_budget_given;
-    int64_t auto_ceiling = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
+    const int64_t auto_ceiling_named = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
+    int64_t auto_ceiling = auto_ceiling_named;
     if (o.prefill_auto_fit && !o.resident_cpu_experts) auto_ceiling = 8192;
     if (integrated && o.prefill_auto_fit && auto_ceiling > kMaxAutoChunk) auto_ceiling = kMaxAutoChunk;
+    if (auto_ceiling != auto_ceiling_named)
+        basalt::log::info("basalt generate", "prompt chunk ceiling %lld -> %lld tokens (%s)",
+                          (long long) auto_ceiling_named, (long long) auto_ceiling,
+                          !o.resident_cpu_experts ? "auto fit without resident RAM" : "integrated GPU chunk cap");
     // The peer tiers' fill (gpu-mode peer, the shared driver over TierPeers): 0, or the start's exit code.  With
     // --peer-exclusive it is done before the RAM complement, which then leaves the peers' experts out, so they are read
     // from the file here and held only on the peers.

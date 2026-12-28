@@ -30,6 +30,7 @@ void Engine::relend() {   // the prompt path's loans: each part's end of the slo
     bool any = false;
     for (const PfPart& p : pf_parts) any = any || p.first >= 0;
     if (!any) return;
+    const int64_t was = o.prefill_chunk;
     // each loaned part's largest chunk on its own card and cache; the shared chunk is the least of them
     int64_t shared = INT64_MAX;
     for (const PfPart& p : pf_parts) {
@@ -46,6 +47,10 @@ void Engine::relend() {   // the prompt path's loans: each part's end of the slo
         p.first_now = -1;   // laid out again at the next loan
     }
     o.prefill_chunk = shared;
+    // a silent cap downgrade is invisible otherwise: say every change, in the startup line's shape
+    if (shared != was)
+        basalt::log::info("basalt serve", "prompt chunk %lld -> %lld tokens (expert cache %lld slots)", (long long) was,
+                          (long long) shared, (long long) xcache.slots());
 }
 
 // The resident RAM mode holds only the experts no slot holds, so an expert in a slot about to go has no RAM

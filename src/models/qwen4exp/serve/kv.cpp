@@ -777,9 +777,9 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
     const int64_t mapped_delta = (int64_t) (basalt::core::session_kv_mapped_bytes(s) - kv_before);
     ++kv_moves;
     basalt::log::info("basalt serve", "elastic KV: %lld cells backed (+%.0f MiB), the expert cache %lld -> %lld "
-                         "slots, in %.1f ms", (long long) basalt::core::session_kv_cells(s),
+                         "slots, in %.1f ms, prompt chunk %lld", (long long) basalt::core::session_kv_cells(s),
                  (double) mapped_delta / 1048576.0, (long long) before, (long long) xc.slots(),
-                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), (long long) o.prefill_chunk);
     kv_ceiling_note();
     return true;
 }
@@ -990,9 +990,9 @@ bool Engine::kv_release_side(const KvSide& sd, basalt::core::SessionState& s, in
     // a pool slot's turn often gives back nothing a page holds: said only when something moved
     if (had != basalt::core::session_kv_cells(s) || before != xc.slots())
     basalt::log::info("basalt serve", "elastic KV: %lld -> %lld cells backed, the expert cache %lld -> %lld "
-                         "slots, in %.1f ms", (long long) had, (long long) basalt::core::session_kv_cells(s),
+                         "slots, in %.1f ms, prompt chunk %lld", (long long) had, (long long) basalt::core::session_kv_cells(s),
                  (long long) before, (long long) xc.slots(),
-                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), (long long) o.prefill_chunk);
     kv_ceiling_note();
     return true;
 }
