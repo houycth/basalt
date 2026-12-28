@@ -487,6 +487,8 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         fl_.waiting = false;
         const Clock::time_point a = fl_.wait_t0;
         const Clock::time_point b = Clock::now();
+        // the doorbell: stop the warm-up started after the previous layer before this layer's pool reads compete with it
+        if (tail_on() && T <= dm_rows_ && dm_->warm != nullptr) warm_pool_->idle_stop();
         cur_layer_ = want - 1;
         set_plan_slot();
         const int n = T;
@@ -529,21 +531,67 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             ms_host += ms_since(tp);
         }
         *flag = want;
-        if (tail_on() && T <= dm_rows_ && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up
+        const double wait_ms = std::chrono::duration<double, std::milli>(b - a).count();
+        const double pool_ms = ms_since(b);
+        if (tail_on() && T <= dm_rows_ && dm_->warm != nullptr) {   // per-layer demand gate and the next layer's warm-up
             CpuWarm& w = *dm_->warm;
-            warm_pool_->idle_stop();
-            w.layer = (int) (l + 1);
-            w.n_tok = std::min(n, (int) kVerifyMaxT);
-            w.xq = dm_->h_xq + (size_t) k * dm_->xq_stride;
-            w.res0 = dm_->shadow0.data() + (size_t) (l + 1) * g.n_expert;
-            w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) (l + 1) * g.n_expert : nullptr;
-            w.arrive.store(0, std::memory_order_relaxed);
-            w.ready.store(0, std::memory_order_relaxed);
-            w.blob = nullptr;
-            warm_pool_->idle_start(&warm_job, &w, 2 * warm_pool_->active_workers());
+            const basalt::kernels::DmRing& R = dm_->h_ring[k];
+            const int64_t next_l = l + 1;
+            if (l > lb_ && (size_t) l < w.layer_duty.size()) {
+                const double period_ms = wait_ms + pool_ms;
+                const float duty = period_ms > 0.0 ? (float) (pool_ms / period_ms) : 0.0f;
+                const int64_t m = (int64_t) n * ss.k;
+                uint64_t seen[8] = {};
+                int distinct_cpu = 0;
+                for (int64_t i = 0; i < m; ++i) {
+                    const int32_t e = R.ids[i];
+                    if (R.kind[i] < 0 && e >= 0 && e < 512) {
+                        const uint64_t bit = 1ull << (e & 63);
+                        if ((seen[e >> 6] & bit) == 0) {
+                            seen[e >> 6] |= bit;
+                            ++distinct_cpu;
+                        }
+                    }
+                }
+                const auto gate = verify_detail::warm_gate_update(
+                    w.layer_duty[(size_t) l], w.layer_misses[(size_t) l], w.layer_warm_on[(size_t) l] != 0, duty,
+                    (float) distinct_cpu, w.duty_on, w.duty_off, w.min_misses);
+                w.layer_duty[(size_t) l] = gate.duty;
+                w.layer_misses[(size_t) l] = gate.misses;
+                w.layer_warm_on[(size_t) l] = gate.on ? 1 : 0;
+                // prediction hits: the experts picked during layer l-1 that this layer's ring routed to the CPU
+                if (w.ready.load(std::memory_order_acquire) != 0 && w.picked_layer == (int) l) {
+                    uint64_t hit = 0;
+                    for (int i = 0; i < w.picked_n && i < CpuWarm::kMaxWarm; ++i) {
+                        const int e = w.picked_ids[i];
+                        if (e >= 0 && e < 512 && (seen[e >> 6] & (1ull << (e & 63))) != 0) ++hit;
+                    }
+                    if (hit > 0) w.hit_picks.fetch_add(hit, std::memory_order_relaxed);
+                }
+            }
+            if (next_l < le_ && (size_t) next_l < w.layer_warm_on.size()) {
+                if (w.layer_warm_on[(size_t) next_l] && w.warm_cap > 0) {
+                    w.layer = (int) next_l;
+                    w.n_tok = std::min(n, (int) kVerifyDmMaxRows);
+                    const int cap = std::clamp(w.warm_cap, 0, CpuWarm::kMaxWarm);
+                    w.max_warm = std::clamp((int) std::ceil(w.layer_misses[(size_t) next_l]), 1, cap);
+                    w.xq = dm_->h_xq + (size_t) k * dm_->xq_stride;
+                    w.res0 = dm_->shadow0.data() + (size_t) next_l * g.n_expert;
+                    w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) next_l * g.n_expert : nullptr;
+                    w.n_xres = (int) std::min<size_t>(dm_->xp.size(), (size_t) basalt::kernels::kDmMaxX);
+                    for (int q = 0; q < w.n_xres; ++q)
+                        w.xres[q] = dm_->xp[(size_t) q].shadow.data() + (size_t) next_l * (size_t) g.n_expert;
+                    w.arrive.store(0, std::memory_order_relaxed);
+                    w.ready.store(0, std::memory_order_relaxed);
+                    w.jobs.fetch_add(1, std::memory_order_relaxed);
+                    warm_pool_->idle_start(&warm_job, &w, 2 * warm_pool_->active_workers());
+                } else if (!w.layer_warm_on[(size_t) next_l]) {
+                    w.gate_off_layers.fetch_add(1, std::memory_order_relaxed);   // gate off: no score, no read
+                }
+            }
         }
-        ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
-        ms_pool += ms_since(b);
+        ms_wait += wait_ms;
+        ms_pool += pool_ms;
         ++fl_.k;
     }
     if (tail_on() && T <= dm_rows_ && dm_->warm != nullptr) warm_pool_->idle_stop();
@@ -644,6 +692,15 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         const double nw = (double) dm_->wstat_windows;
         basalt::log::raw("basalt verify: dm_wait over %lld windows (avg T %.2f):\n%s", (long long) dm_->wstat_windows,
                      dm_->wstat_t / nw, basalt::kernels::dec_moe_stats_text(w.data(), nw).c_str());
+        if (dm_->warm != nullptr) {   // the same 200-window block's CpuWarm counters, reset for the next block
+            CpuWarm& cw = *dm_->warm;
+            basalt::log::raw("cpu_warm: jobs=%llu picks=%llu hit=%llu bytes=%llu gate_off=%llu\n",
+                             (unsigned long long) cw.jobs.exchange(0, std::memory_order_relaxed),
+                             (unsigned long long) cw.picks.exchange(0, std::memory_order_relaxed),
+                             (unsigned long long) cw.hit_picks.exchange(0, std::memory_order_relaxed),
+                             (unsigned long long) cw.bytes_claimed.exchange(0, std::memory_order_relaxed),
+                             (unsigned long long) cw.gate_off_layers.exchange(0, std::memory_order_relaxed));
+        }
         dm_->wstat_windows = 0;
         dm_->wstat_t = 0;
     }

@@ -220,11 +220,15 @@ bool Verifier::dm_init(std::string& err) {
         d->pin = nullptr;
     }
     // the warm-ups' predictors, quantized once: every layer's router in int8 for the peer's, in 4-bit for the CPU pool's
-    // the CPU warm-up is for layers with q8 activation rows
-    const bool cpu_warm = warm_pool_ != nullptr && warm_src_ != nullptr && K <= 16 && !float_rows &&
-                          std::all_of(lay.fmt.begin(), lay.fmt.end(), [&](const basalt::kernels::cpu::NativeFmt& f) {
-                              return f.bytes == lay.fmt[0].bytes && f.down_off == lay.fmt[0].down_off;
-                          });
+    // the CPU warm-up is for layers with q8 activation rows.  Mixed formats between layers are allowed (per-layer fmts);
+    // a layer whose experts have per-expert formats stays off.
+    bool any_per_expert = false;
+    for (int64_t l = 0; l < g.n_layers && !any_per_expert; ++l) any_per_expert = lay.has_per_expert(l);
+    // off by default: on the target pack/placement the misses EWMA keeps the gate closed (~97% of layer-windows,
+    // ABBA showed no gain beyond noise); --exp cpu_warm=1 enables it (see the S3 delivery report)
+    const bool cpu_warm_on = exp_flag("cpu_warm", 0) != 0;
+    const bool cpu_warm = cpu_warm_on && warm_pool_ != nullptr && warm_src_ != nullptr && K <= 16 && !float_rows &&
+                          !any_per_expert && lay.fmt.size() >= (size_t) g.n_layers;
     std::vector<int8_t> rq_h;
     std::vector<float> rs_h;
     std::vector<uint8_t> rq4_h;
@@ -234,6 +238,10 @@ bool Verifier::dm_init(std::string& err) {
                           router_codes(*wt_, g, peer_on ? &rq_h : nullptr, peer_on ? &rs_h : nullptr,
                                        cpu_warm ? &rq4_h : nullptr, cpu_warm ? &rs4_h : nullptr);
     const bool router_ok = peer_on && codes_ok;
+    if (!cpu_warm_on)
+        basalt::log::info("basalt verify", "CpuWarm off by default (--exp cpu_warm=1 enables it)");
+    else if (cpu_warm && !codes_ok)
+        basalt::log::warn("basalt verify", "CpuWarm off: router_codes could not quantize every layer's router (ffn_gate_inp is not a BF16 table or its copy failed)");
     if (peer_ != nullptr && peer_->valid()) {
         const OnDevice on(peer_->device());
         d->pdev = peer_->device();
@@ -324,8 +332,20 @@ bool Verifier::dm_init(std::string& err) {
         w->rq = std::move(rq4_h);
         w->rs = std::move(rs4_h);
         w->n_expert = (int) g.n_expert; w->n_embd = (int) N; w->k = (int) K; w->src = warm_src_;
-        w->bytes = lay.fmt[0].bytes;
-        w->down_off = lay.fmt[0].down_off;
+        w->fmts.assign(lay.fmt.begin(), lay.fmt.begin() + (ptrdiff_t) g.n_layers);
+        w->pool = warm_pool_;
+        w->n_groups = std::max(1, warm_pool_->groups());
+        w->layer_duty.assign((size_t) g.n_layers, 0.5f);
+        w->layer_misses.assign((size_t) g.n_layers, 2.0f);
+        w->layer_warm_on.assign((size_t) g.n_layers, 1);
+        // the --exp switches read once here, stored; no map lookup per layer or per window
+        w->duty_on = (float) exp_flag("cpu_warm_duty_on", CpuWarm::kDutyOn);
+        w->duty_off = (float) exp_flag("cpu_warm_duty_off", CpuWarm::kDutyOff);
+        w->min_misses = (float) exp_flag("cpu_warm_min_misses", CpuWarm::kMinMisses);
+        w->warm_cap = std::clamp((int) std::lround(exp_flag("cpu_warm_max", 2.0)), 0, CpuWarm::kMaxWarm);
+        w->max_warm = 2;
+        for (int gg = 0; gg < w->n_groups && gg < basalt::kernels::cpu::ExpertPool::kMaxGroups; ++gg)
+            w->spans[gg].reserve(256);
         w->logits.assign((size_t) kVerifyDmMaxRows * g.n_expert, 0.0f);
         d->warm = w;
     }
@@ -384,7 +404,8 @@ bool Verifier::dm_init(std::string& err) {
     basalt::log::info("basalt verify", "the MoE tail planned on the device%s%s", served.c_str(),
                  all_resident_ ? ", for the windows with experts out of VRAM" : "");
     if (d->warm != nullptr)
-        basalt::log::info("basalt verify", "the CPU pool warms its likeliest next-layer expert between doorbells");
+        basalt::log::info("basalt verify", "the CPU pool warms up to %d next-layer experts between doorbells (groups %d, duty gate %.2f/%.2f)",
+                          d->warm->warm_cap, d->warm->n_groups, d->warm->duty_on, d->warm->duty_off);
     return true;
 }
 

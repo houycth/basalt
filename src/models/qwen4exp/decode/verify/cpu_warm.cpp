@@ -21,6 +21,16 @@
 
 namespace basalt::core::verify_detail {
 
+WarmGateUpdate warm_gate_update(float duty, float misses, bool warm_on, float sample_duty, float sample_misses,
+                                float duty_on, float duty_off, float min_misses, float alpha) {
+    const float nd = duty * (1.0f - alpha) + sample_duty * alpha;
+    const float nm = misses * (1.0f - alpha) + sample_misses * alpha;
+    bool on = warm_on;
+    if (on && (nd < duty_off || nm < min_misses)) on = false;
+    else if (!on && (nd >= duty_on && nm >= min_misses)) on = true;
+    return {nd, nm, on};
+}
+
 #if defined(BASALT_ARCH_X86)
 // layer `c.layer`'s router rows [e0, e1) on the job's tokens
 BASALT_TARGET_AVX2_FMA_F16C void warm_logits(CpuWarm& c, int e0, int e1, const std::atomic<bool>& stop) {
@@ -37,6 +47,7 @@ BASALT_TARGET_AVX2_FMA_F16C void warm_logits(CpuWarm& c, int e0, int e1, const s
             __m256 acc[kTile];
             for (int t = 0; t < nt; ++t) acc[t] = _mm256_setzero_ps();
             for (int b = 0; b < NB; ++b) {
+                if ((b & 15) == 0 && stop.load(std::memory_order_relaxed)) return;   // stop check every 16 blocks
                 const __m128i q = _mm_loadu_si128((const __m128i*) (row + b * 16));
                 const __m128i ql = _mm_sub_epi8(_mm_and_si128(q, lo4), off);
                 const __m128i qh = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(q, 4), lo4), off);
@@ -71,17 +82,30 @@ void warm_logits(CpuWarm& c, int e0, int e1, const std::atomic<bool>& stop) {
     float out[basalt::kernels::kVerifyDmMaxRows];
     for (int e = e0; e < e1; ++e) {
         if (stop.load(std::memory_order_relaxed)) return;
-        for (int t0 = 0; t0 < pt; t0 += basalt::kernels::cpu::MAXT)   // (the dot takes MAXT tokens)
+        for (int t0 = 0; t0 < pt; t0 += basalt::kernels::cpu::MAXT) {   // (the dot takes MAXT tokens)
+            if (stop.load(std::memory_order_relaxed)) return;
             basalt::kernels::cpu::router_q4_dot_neon(R + (size_t) e * (c.n_embd / 2), S + (size_t) e * NB, NB,
                                                      c.xq + (size_t) t0 * NB * 36, std::min(pt - t0, basalt::kernels::cpu::MAXT), out + t0);
+        }
         for (int t = 0; t < pt; ++t) c.logits[(size_t) t * c.n_expert + e] = out[t];
     }
 }
 #endif
 
-// every token's top k (softmax weights over them), summed per predicted expert only the CPU holds; the likeliest
+// every token's top k (softmax weights over them), summed per predicted expert only the CPU holds; queue up to
+// kMaxWarm likeliest blobs sliced by L3 group in compute order (gate, up, down) so each CCX warms the rows it computes
 void warm_select(CpuWarm& c) {
+    const int G = std::clamp(c.n_groups, 1, basalt::kernels::cpu::ExpertPool::kMaxGroups);
+    for (int gg = 0; gg < basalt::kernels::cpu::ExpertPool::kMaxGroups; ++gg) {
+        c.spans[gg].clear();
+        c.next_span[gg].i.store(0, std::memory_order_relaxed);
+    }
+    c.picked_n = 0;
+    c.picked_layer = c.layer;
     const int NE = c.n_expert, K = std::min(c.k, 16);
+    if (c.src == nullptr || c.res0 == nullptr || NE <= 0 || NE > 512 ||
+        c.layer < 0 || (size_t) c.layer >= c.fmts.size())
+        return;
     float score[512] = {};
     for (int t = 0; t < c.n_tok; ++t) {
         const float* lg = c.logits.data() + (size_t) t * NE;
@@ -100,19 +124,79 @@ void warm_select(CpuWarm& c) {
         for (int j = 0; j < m; ++j) sum += (w[j] = std::exp(val[j] - val[0]));
         for (int j = 0; j < m; ++j) {
             const int e = top[j];
-            if (c.res0[e] >= 0 || (c.res1 != nullptr && c.res1[e] >= 0)) continue;   // a GPU holds it
+            bool on_gpu = c.res0[e] >= 0 || (c.res1 != nullptr && c.res1[e] >= 0);
+            for (int q = 0; !on_gpu && q < c.n_xres; ++q)
+                on_gpu = c.xres[q] != nullptr && c.xres[q][e] >= 0;
+            if (on_gpu) continue;
             score[e] += w[j] / sum;
         }
     }
-    int best = -1;
-    for (int e = 0; e < NE; ++e)
-        if (score[e] > 0.0f && (best < 0 || score[e] > score[best])) best = e;
-    c.blob = best >= 0 ? c.src->resident_blob(c.layer, best) : nullptr;
+    const int limit = std::clamp(c.max_warm, 0, CpuWarm::kMaxWarm);
+    if (limit == 0) return;
+    struct Pick { float score; int e; };
+    Pick picks[CpuWarm::kMaxWarm];
+    int np = 0;
+    for (int e = 0; e < NE; ++e) {
+        const float s = score[e];
+        if (s <= 0.0f) continue;
+        if (np == limit && s <= picks[np - 1].score) continue;
+        int j = np < limit ? np++ : limit - 1;
+        while (j > 0 && picks[j - 1].score < s) { picks[j] = picks[j - 1]; --j; }
+        picks[j] = {s, e};
+    }
+    // Check resident_blob only for ranked candidates; refill from the next scores when a picked expert is not resident.
+    const uint8_t* blobs[CpuWarm::kMaxWarm];
+    int picked_e[CpuWarm::kMaxWarm];
+    int nb = 0;
+    uint8_t used[512] = {};
+    for (int attempt = 0; attempt < CpuWarm::kMaxWarm; ++attempt) {
+        for (int i = 0; i < np && nb < limit; ++i) {
+            if (used[picks[i].e]) continue;
+            used[picks[i].e] = 1;
+            const uint8_t* b = c.src->resident_blob(c.layer, picks[i].e);
+            if (b != nullptr) { picked_e[nb] = picks[i].e; blobs[nb++] = b; }
+        }
+        if (nb >= limit || np == 0) break;
+        np = 0;
+        for (int e = 0; e < NE; ++e) {
+            const float s = score[e];
+            if (s <= 0.0f || used[e]) continue;
+            if (np == limit && s <= picks[np - 1].score) continue;
+            int j = np < limit ? np++ : limit - 1;
+            while (j > 0 && picks[j - 1].score < s) { picks[j] = picks[j - 1]; --j; }
+            picks[j] = {s, e};
+        }
+    }
+    if (nb == 0) return;
+    c.picked_n = nb;
+    for (int i = 0; i < nb; ++i) c.picked_ids[i] = picked_e[i];
+    c.picks.fetch_add((uint64_t) nb, std::memory_order_relaxed);
+    constexpr uint32_t kChunk = 64u << 10;
+    const auto& f = c.fmts[(size_t) c.layer];
+    auto add = [&](int g, const uint8_t* p, size_t len) {
+        for (size_t o = 0; o < len; o += kChunk)
+            c.spans[g].push_back({p + o, (uint32_t) std::min<size_t>(kChunk, len - o)});
+    };
+    // NVFP4's 16-byte tail scales (f.tail, the blob's last bytes) lie past the down rows and are not in these spans:
+    // they are tiny and the compute reads them with the rows anyway (EXL3's tail vectors likewise).
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* b = blobs[i];
+        for (int g = 0; g < G; ++g) {
+            int flo = 0, fhi = 0, dlo = 0, dhi = 0;
+            basalt::kernels::cpu::ExpertPool::group_rows(g, G, (int) f.n_ff, flo, fhi);
+            basalt::kernels::cpu::ExpertPool::group_rows(g, G, (int) f.n_embd, dlo, dhi);
+            // a gateless layer (relu2_cap > 0) holds only the up rows at the blob's start: no separate gate rows
+            // (the same guard as ExpertPool::warm_expert in pool_groups.cpp)
+            if (f.relu2_cap <= 0.f) add(g, b + (size_t) flo * f.gu_row, (size_t) (fhi - flo) * f.gu_row);
+            add(g, b + f.up_off + (size_t) flo * f.up_row, (size_t) (fhi - flo) * f.up_row);
+            add(g, b + f.down_off + (size_t) dlo * f.d_row, (size_t) (dhi - dlo) * f.d_row);
+        }
+    }
 }
 
-// 2 W jobs: jobs 0..W-1 each score a slice of the router, and the last to finish picks the expert; jobs W..2W-1 each
-// read a share of it.  The pool hands out the jobs in index order, so a share job is claimed only after every slice
-// job is, and a slice job never waits: the share jobs' wait ends however many workers took part.
+// 2 W jobs: jobs 0..W-1 each score a slice of the router, and the last to finish picks the experts and builds each
+// L3 group's spans; jobs W..2W-1 claim spans from their own group's list and stream them into L3.  The pool hands
+// out jobs in index order, so a read job is claimed only after every slice job is, and a slice job never waits.
 void warm_job(void* ctx, int j, int W, const std::atomic<bool>& stop) {
     CpuWarm& c = *(CpuWarm*) ctx;
     if (j < W) {
@@ -123,24 +207,28 @@ void warm_job(void* ctx, int j, int W, const std::atomic<bool>& stop) {
         }
         return;
     }
-    const int w = j - W;
     while (c.ready.load(std::memory_order_acquire) == 0) {
         if (stop.load(std::memory_order_relaxed)) return;
         basalt::platform::cpu_relax();
     }
-    // this worker's share of the blob, one load per line: the gate and up rows first (computed first), then the down
-    // rows, so a read the doorbell cuts short has warmed the start of the computation
-    if (c.blob == nullptr) return;
+    const int G = std::clamp(c.n_groups, 1, basalt::kernels::cpu::ExpertPool::kMaxGroups);
+    const int g = (G > 1 && c.pool != nullptr) ? std::clamp(c.pool->group_here(), 0, G - 1) : 0;
+    const auto& sp = c.spans[g];
+    if (sp.empty()) return;
     uint64_t x = 0;
-    for (int part = 0; part < 2; ++part) {
-        const size_t r0 = part == 0 ? 0 : c.down_off, r1 = part == 0 ? c.down_off : c.bytes;
-        const size_t per = ((r1 - r0 + (size_t) W - 1) / (size_t) W + 63) & ~(size_t) 63;
-        const size_t b0 = std::min(r1, r0 + per * (size_t) w), b1 = std::min(r1, b0 + per);
-        for (size_t o = b0; o < b1; o += 4096) {
-            if (stop.load(std::memory_order_relaxed)) { part = 2; break; }
-            const uint8_t* p = c.blob + o;
-            const size_t n = std::min<size_t>(4096, b1 - o);
-            for (size_t q = 0; q + 8 <= n; q += 64) x += *(const volatile uint64_t*) (p + q);
+    for (;;) {
+        const int si = c.next_span[g].i.fetch_add(1, std::memory_order_relaxed);
+        if (si >= (int) sp.size()) break;
+        const uint8_t* p = sp[(size_t) si].p;
+        const uint32_t n = sp[(size_t) si].n;
+        c.bytes_claimed.fetch_add((uint64_t) n, std::memory_order_relaxed);
+        for (uint32_t o = 0; o < n; o += 4096) {
+            if (stop.load(std::memory_order_relaxed)) {
+                if (x == 0x9e3779b97f4a7c15ull) c.sink.fetch_add(x, std::memory_order_relaxed);
+                return;
+            }
+            const uint32_t end = std::min(n, o + 4096u);
+            for (uint32_t q = o; q < end; q += 64) x += *(const volatile uint8_t*) (p + q);
         }
     }
     if (x == 0x9e3779b97f4a7c15ull) c.sink.fetch_add(x, std::memory_order_relaxed);   // keeps the loads
