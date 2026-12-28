@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <span>
 #include <tuple>
 #include <utility>
@@ -21,9 +22,12 @@ struct SwapRankInput {
     std::span<const float> usage;
     std::span<const int32_t> res, profile, peer;
     std::span<const uint8_t> protected_experts;
+    /// The geometry class of each layer (blobs of one size); empty: one class over every layer.
+    std::span<const int32_t> layer_class;
 
     bool on_peer(size_t i) const { return !peer.empty() && peer[i] >= 0; }
     bool reserved(size_t i) const { return !protected_experts.empty() && protected_experts[i]; }
+    bool classed() const { return layer_class.size() == (size_t) layers; }
 };
 
 // A copy of the tables a ranking read: the ranking holds for as long as they still match it bit for bit.
@@ -37,18 +41,19 @@ public:
         profile_.assign(input.profile.begin(), input.profile.end());
         peer_.assign(input.peer.begin(), input.peer.end());
         protected_.assign(input.protected_experts.begin(), input.protected_experts.end());
+        layer_class_.assign(input.layer_class.begin(), input.layer_class.end());
     }
 
     bool matches(const SwapRankInput& input) const {
         return layers_ == input.layers && experts_ == input.experts && same(usage_, input.usage) &&
                same(res_, input.res) && same(profile_, input.profile) && same(peer_, input.peer) &&
-               same(protected_, input.protected_experts);
+               same(protected_, input.protected_experts) && same(layer_class_, input.layer_class);
     }
 
 private:
     int64_t layers_ = -1, experts_ = -1;
     std::vector<float> usage_;
-    std::vector<int32_t> res_, profile_, peer_;
+    std::vector<int32_t> res_, profile_, peer_, layer_class_;
     std::vector<uint8_t> protected_;
 
     template <class T>
@@ -60,7 +65,29 @@ private:
 class SwapRanker {
 public:
     // The cap covers the base share; saturation counts main pairs, not the once fill.
+    // With layer_class, each class ranks on its own (Stage1 + once) and the class lists merge by gain, capped once.
     bool across(const SwapRankInput& input, size_t base, size_t cap, size_t saturation, std::vector<Swap>& swaps) {
+        if (!input.classed()) return across_impl(input, -1, base, cap, saturation, swaps);
+        swaps.clear();
+        std::vector<int32_t> classes(input.layer_class.begin(), input.layer_class.end());
+        std::sort(classes.begin(), classes.end());
+        classes.erase(std::unique(classes.begin(), classes.end()), classes.end());
+        std::vector<Swap> part;
+        bool saturated = false;
+        for (const int32_t c : classes) {
+            saturated = across_impl(input, c, base, cap, saturation, part) || saturated;
+            std::vector<Swap> merged;
+            merged.reserve(swaps.size() + part.size());
+            std::merge(swaps.begin(), swaps.end(), part.begin(), part.end(), std::back_inserter(merged),
+                       [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
+            swaps.swap(merged);
+        }
+        if (swaps.size() > cap) swaps.resize(cap);
+        return saturated;
+    }
+
+    bool across_impl(const SwapRankInput& input, int32_t only_class, size_t base, size_t cap, size_t saturation,
+                     std::vector<Swap>& swaps) {
         constexpr float once_bar = 1.0f;
         constexpr size_t once_cap = 16;
         swaps.clear();
@@ -72,6 +99,7 @@ public:
         vict_.reserve(input.usage.size());
         once_.reserve(input.usage.size());
         for (int32_t l = 0; l < input.layers; ++l) {
+            if (only_class >= 0 && input.layer_class[(size_t) l] != only_class) continue;
             const size_t off = (size_t) l * input.experts;
             for (int32_t e = 0; e < input.experts; ++e) {
                 const size_t i = off + e;

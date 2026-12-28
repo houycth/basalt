@@ -4,6 +4,12 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine.hpp"
 
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
 namespace basalt::models::qwen4exp::serve {
 
 namespace {
@@ -197,6 +203,136 @@ bool Engine::rank_swaps(const SwapRankInput& input, bool across, size_t base, si
     return swap_ranker_.by_layer(input, promote_load, cap, saturation, swaps);
 }
 
+// --exp tier_class_shadow: next to the by_layer ranking, rank with the same tables per geometry class (across, applied
+// to no slot) and tally what the class ranking would pick that by_layer does not: cross-layer swaps (cross_only) and
+// same-layer swaps under the lower candidate threshold (thresh_only), plus the per-layer residency and miss picture.
+void Engine::tier_shadow_round(const SwapRankInput& input, size_t base, size_t cap, size_t saturation, double decay) {
+    TierShadow& S = tier_shadow_;
+    if (!S.on || !input.classed() || xq_layer_class_.size() != (size_t) g.n_layers) return;
+    shadow_ranker_.by_layer(input, promote_load, cap, saturation, shadow_by_);
+    shadow_ranker_.across(input, base, cap, saturation, shadow_swaps_);
+    if (S.win_first < 0) {
+        S.win_first = ba_win;
+        S.win_report = ba_win;
+        S.multi_last = drive.d.multi_misses;
+        S.slots_sum.assign((size_t) g.n_layers, 0.0);
+        S.miss_sum.assign((size_t) g.n_layers, 0.0);
+        S.cold_sum.assign((size_t) g.n_layers, 0.0);
+    }
+    ++S.rounds;
+    S.by_n += (int64_t) shadow_by_.size();
+    std::vector<int64_t> by_in;
+    by_in.reserve(shadow_by_.size());
+    for (const Swap& s : shadow_by_) {
+        S.by_gain += s.gain;
+        by_in.push_back((int64_t) s.layer * g.n_expert + s.in);
+    }
+    std::sort(by_in.begin(), by_in.end());
+    S.across_n += (int64_t) shadow_swaps_.size();
+    const double tail_from = 0.9 * (double) xcache.slots();   // the last tenth of the main card's cache slots
+    for (const Swap& s : shadow_swaps_) {
+        S.across_gain += s.gain;
+        const bool cross = s.layer != s.lout;
+        const int32_t vslot = s.lout >= 0 && s.lout < input.layers && s.out >= 0 ? input.res[(size_t) s.lout * input.experts + s.out] : -1;
+        const bool tail = vslot >= 0 && (double) vslot >= tail_from;
+        if (cross) {
+            ++S.cross_layer_n;
+            S.cross_layer_gain += s.gain;
+            ++S.cross_victims;
+            S.cross_tail += tail;
+        }
+        if (std::binary_search(by_in.begin(), by_in.end(), (int64_t) s.layer * g.n_expert + s.in)) {
+            ++S.both_n;
+        } else if (cross) {
+            ++S.cross_n;
+            S.cross_gain += s.gain;
+            ++S.cross_only_victims;
+            S.cross_only_tail += tail;
+        } else {
+            ++S.thresh_n;
+            S.thresh_gain += s.gain;
+        }
+    }
+    double nonres = 0.0;
+    for (int64_t l = 0; l < input.layers; ++l) {
+        int slots = 0;
+        double miss = 0.0, cold = 1e30;
+        for (int32_t e = 0; e < input.experts; ++e) {
+            const size_t i = (size_t) l * input.experts + e;
+            const float u = input.usage[i];
+            if (input.res[i] >= 0) {
+                ++slots;
+                cold = std::min(cold, (double) u);
+            } else if (!input.reserved(i)) {
+                miss += (double) u;
+            }
+        }
+        S.slots_sum[(size_t) l] += (double) slots;
+        S.miss_sum[(size_t) l] += miss;
+        S.cold_sum[(size_t) l] += cold == 1e30 ? 0.0 : cold;
+        nonres += miss;
+    }
+    S.nonres_sum += nonres;
+    S.multi_total += drive.d.multi_misses - S.multi_last;
+    S.multi_last = drive.d.multi_misses;
+    S.win_last = ba_win;
+    (void) decay;
+    if (S.win_last - S.win_report >= 2000) {
+        S.win_report = S.win_last;
+        tier_shadow_report("progress");
+    }
+}
+
+void Engine::tier_shadow_report(const char* why) {
+    const TierShadow& S = tier_shadow_;
+    if (!S.on || S.rounds == 0) return;
+    const double rounds = (double) S.rounds;
+    const double windows = (double) std::max<int64_t>(1, S.win_last - S.win_first + 1);
+    const double cpu_per_win = (double) S.multi_total / windows;
+    const double nonres_avg = S.nonres_sum / rounds;
+    const double cross_avg = S.cross_gain / rounds;
+    const double thresh_avg = S.thresh_gain / rounds;
+    const double frac = nonres_avg > 0.0 ? cross_avg / nonres_avg : 0.0;
+    basalt::log::info("basalt serve",
+        "tier shadow (%s): windows %lld rounds %lld, cpu experts/window %.2f; by_layer %.2f swaps/round gain %.2f; "
+        "class across %.2f swaps/round gain %.2f; cross_only %.2f swaps/round gain %.2f; thresh_only %.2f gain %.2f; "
+        "both %.2f; cross_layer %.2f gain %.2f; nonres usage %.2f; cross_only predicted %.2f experts/window (%.1f%%); "
+        "victim tail10%%: cross_layer %.1f%% (%lld/%lld), cross_only %.1f%% (%lld/%lld)",
+        why, (long long) (S.win_last - S.win_first + 1), (long long) S.rounds, cpu_per_win, S.by_n / rounds,
+        S.by_gain / rounds, S.across_n / rounds, S.across_gain / rounds, S.cross_n / rounds, cross_avg, S.thresh_n / rounds,
+        thresh_avg, S.both_n / rounds, S.cross_layer_n / rounds, S.cross_layer_gain / rounds, nonres_avg,
+        frac * cpu_per_win, frac * 100.0, S.cross_victims ? 100.0 * (double) S.cross_tail / (double) S.cross_victims : 0.0,
+        (long long) S.cross_tail, (long long) S.cross_victims,
+        S.cross_only_victims ? 100.0 * (double) S.cross_only_tail / (double) S.cross_only_victims : 0.0,
+        (long long) S.cross_only_tail, (long long) S.cross_only_victims);
+    if (std::strcmp(why, "exit") != 0) return;
+    const size_t L = (size_t) g.n_layers;
+    std::vector<std::pair<double, size_t>> by_miss;
+    std::vector<double> colds;
+    double miss_all = 0.0;
+    for (size_t l = 0; l < L && l < S.miss_sum.size(); ++l) {
+        by_miss.emplace_back(S.miss_sum[l] / rounds, l);
+        miss_all += S.miss_sum[l] / rounds;
+        if (S.slots_sum[l] > 0.5) colds.push_back(S.cold_sum[l] / rounds);
+    }
+    const size_t top_n = std::max<size_t>(1, (L + 3) / 4);
+    std::partial_sort(by_miss.begin(), by_miss.begin() + (std::ptrdiff_t) std::min(top_n, by_miss.size()), by_miss.end(),
+                      [](const auto& a, const auto& b) { return a.first > b.first; });
+    double miss_top = 0.0;
+    for (size_t i = 0; i < top_n && i < by_miss.size(); ++i) miss_top += by_miss[i].first;
+    double cold_med = 0.0;
+    if (!colds.empty()) {
+        std::sort(colds.begin(), colds.end());
+        cold_med = colds[colds.size() / 2];
+    }
+    basalt::log::info("basalt serve", "tier shadow layers: top quartile miss share %.1f%%, coldest resident usage median %.3f (%zu donor layers), per layer: class slots miss_usage cold_usage",
+                      miss_all > 0.0 ? 100.0 * miss_top / miss_all : 0.0, cold_med, colds.size());
+    for (size_t l = 0; l < L && l < S.miss_sum.size(); ++l)
+        basalt::log::raw("tier shadow layer %d class %d slots %.2f miss %.2f cold %.2f\n", (int) l,
+                         l < xq_layer_class_.size() ? xq_layer_class_[l] : -1, S.slots_sum[l] / rounds,
+                         S.miss_sum[l] / rounds, S.cold_sum[l] / rounds);
+}
+
 // When the next round_begin starts a round, its ranking is made here, while the host waits on the lone slot's
 // drafts; xq_round takes it if its arguments and the tables it read are unchanged by then.
 void Engine::rank_ahead() {
@@ -351,6 +487,11 @@ bool Engine::xq_round() {
         ++ba_ahead;
     } else {
         xq_saturated = rank_swaps(input, xq_across, base, cap, saturation, ranked_swaps_);
+    }
+    if (tier_shadow_.on) {
+        SwapRankInput si = input;
+        si.layer_class = xq_layer_class_;
+        tier_shadow_round(si, base, cap, saturation, fast_decay);
     }
     ahead_ready_ = false;
     const auto& swaps = ranked_swaps_;
@@ -695,6 +836,34 @@ int Engine::init_tiers() {
     for (int64_t l = 1; xq_across && l < g.n_layers; ++l)
         xq_across = !basalt::kernels::cpu::expert_layout().has_per_expert(l) &&
                     basalt::kernels::cpu::expert_layout().blob_bytes(l) == basalt::kernels::cpu::expert_layout().blob_bytes(0);
+
+    // geometry classes (layers with equal blob bytes): --exp tier_class_shadow=1 ranks per class in shadow next to
+    // by_layer; the class table is built whenever the shadow measurement or the class-aware across switch asks for it
+    tier_shadow_.on = basalt::core::exp_flag("tier_class_shadow", 0) != 0;
+    xq_layer_class_.clear();
+    if (tier_shadow_.on || basalt::core::exp_flag("tier_class_across", 0) != 0) {
+        const auto& lay = basalt::kernels::cpu::expert_layout();
+        std::vector<uint64_t> sizes((size_t) g.n_layers), uniq;
+        for (int64_t l = 0; l < g.n_layers; ++l) sizes[(size_t) l] = lay.blob_bytes(l);
+        uniq = sizes;
+        std::sort(uniq.begin(), uniq.end());
+        uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+        xq_layer_class_.resize((size_t) g.n_layers);
+        for (int64_t l = 0; l < g.n_layers; ++l)
+            xq_layer_class_[(size_t) l] = (int32_t) (std::lower_bound(uniq.begin(), uniq.end(), sizes[(size_t) l]) - uniq.begin());
+        std::string desc;
+        char b[96];
+        for (size_t c = 0; c < uniq.size(); ++c) {
+            int64_t n = 0;
+            for (int32_t k : xq_layer_class_) n += k == (int32_t) c;
+            std::snprintf(b, sizeof b, "%sclass %zu: %lld layers %llu bytes", c ? "; " : "", c, (long long) n,
+                          (unsigned long long) uniq[c]);
+            desc += b;
+        }
+        basalt::log::info("basalt serve", "tier classes: %zu over %lld layers (%s); tier_class_shadow=%d tier_class_across=%d",
+                          uniq.size(), (long long) g.n_layers, desc.c_str(), tier_shadow_.on ? 1 : 0,
+                          basalt::core::exp_flag("tier_class_across", 0) != 0 ? 1 : 0);
+    }
 
     xq_stage = 0;   // 0 idle, 1 evictions copying to RAM, 2 incoming experts copying to their slots
     xq_saturated = false;   // the last round had at least kSatRatio times --adapt-swaps misses to swap

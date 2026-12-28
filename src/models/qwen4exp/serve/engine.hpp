@@ -309,6 +309,21 @@ private:
     std::vector<int32_t> prof_rank{};
     SwapRanker swap_ranker_;
     std::vector<Swap> ranked_swaps_;
+    // --exp tier_class_shadow: geometry classes (layers with equal blob bytes) and the shadow class-across ranking run
+    // next to by_layer at each adaptive round, without being applied
+    std::vector<int32_t> xq_layer_class_;
+    struct TierShadow {
+        bool on{};
+        int64_t rounds{}, win_first{-1}, win_last{}, win_report{}, multi_last{}, multi_total{};
+        int64_t across_n{}, by_n{}, cross_n{}, thresh_n{}, both_n{}, cross_layer_n{};
+        int64_t cross_tail{}, cross_victims{}, cross_only_tail{}, cross_only_victims{};
+        double across_gain{}, by_gain{}, cross_gain{}, thresh_gain{}, cross_layer_gain{}, nonres_sum{};
+        std::vector<double> slots_sum, miss_sum, cold_sum;
+    } tier_shadow_;
+    SwapRanker shadow_ranker_;
+    std::vector<Swap> shadow_by_, shadow_swaps_;
+    void tier_shadow_round(const SwapRankInput& input, size_t base, size_t cap, size_t saturation, double decay);
+    void tier_shadow_report(const char* why);
     // the next round's ranking, made while the lone slot's drafts run, with what it read and its arguments
     SwapRankSnapshot ahead_in_;
     std::vector<Swap> ahead_swaps_;

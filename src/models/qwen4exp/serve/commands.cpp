@@ -249,6 +249,7 @@ void Engine::at_exit() {
     (void) xq_drain();
     for (int st = 0; st < std::max(n_stages, 1); ++st)
         for (const std::string& r : stage_ver(st).route_report()) basalt::log::info("basalt serve", "%s", r.c_str());
+    tier_shadow_report("exit");
     save_profile("exit");   // QUIT, or the server closed stdin
 }
 

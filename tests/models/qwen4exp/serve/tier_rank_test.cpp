@@ -21,11 +21,12 @@ struct Fixture {
     std::vector<float> usage;
     std::vector<int32_t> res, profile, peer;
     std::vector<uint8_t> protected_experts;
+    std::vector<int32_t> layer_class;
 
     Fixture(int l, int e)
         : layers(l), experts(e), usage((size_t) l * e), res(usage.size(), -1), profile(usage.size()) {}
 
-    SwapRankInput input() const { return {layers, experts, usage, res, profile, peer, protected_experts}; }
+    SwapRankInput input() const { return {layers, experts, usage, res, profile, peer, protected_experts, layer_class}; }
 };
 
 struct LegacyEntry { float usage; int32_t rank, layer, expert; };
@@ -175,7 +176,55 @@ bool snapshot_checks(const Fixture& f) {
            differs("profile rank", [&](Fixture& g) { ++g.profile[k]; }) &&
            differs("peer table", [&](Fixture& g) { g.peer.assign(g.usage.size(), -1); }) &&
            differs("protected table", [&](Fixture& g) { g.protected_experts.assign(g.usage.size(), 0); }) &&
+           differs("layer class", [&](Fixture& g) { g.layer_class.assign((size_t) g.layers, 0); }) &&
            differs("geometry", [&](Fixture& g) { g.layers = 1; g.experts = (int) g.usage.size(); });
+}
+
+// classed across: a single class is the unclassed across swap for swap; mixed classes never swap across a class
+// boundary, keep the classed output in nonincreasing gain order and leave protected experts out.
+bool class_checks(const std::vector<Fixture>& tables) {
+    SwapRanker ranker;
+    std::vector<Swap> got, plain, part;
+    int checked = 0;
+    for (const Fixture& base_f : tables) {
+        if (base_f.layers < 2) continue;
+        Fixture f = base_f;
+        f.peer.clear();
+        f.protected_experts.resize(f.usage.size(), 0);
+        for (size_t i = 0; i < f.usage.size(); i += 17) f.protected_experts[i] = 1;
+        f.layer_class.assign((size_t) f.layers, 0);
+        const auto one = f.input();
+        (void) ranker.across(one, 96, 384, 192, got);
+        (void) ranker.across(SwapRankInput{f.layers, f.experts, f.usage, f.res, f.profile, {}, f.protected_experts, {}},
+                             96, 384, 192, plain);
+        if (got.size() != plain.size() || !std::equal(got.begin(), got.end(), plain.begin(), same)) {
+            std::printf("tier rank class: single class differs from the unclassed across\n");
+            return false;
+        }
+        f.layer_class.resize((size_t) f.layers);
+        for (int l = 0; l < f.layers; ++l) f.layer_class[(size_t) l] = (l * 3 + l / 5) % 3;
+        const auto mixed = f.input();
+        (void) ranker.across(mixed, 96, 384, 192, got);
+        for (size_t i = 0; i < got.size(); ++i) {
+            const Swap& s = got[i];
+            if (f.layer_class[(size_t) s.layer] != f.layer_class[(size_t) s.lout]) {
+                std::printf("tier rank class: swap crosses classes (%d -> %d)\n", s.layer, s.lout);
+                return false;
+            }
+            if (s.layer < 0 || s.layer >= f.layers || s.in < 0 || s.in >= f.experts || s.out < 0 || s.out >= f.experts ||
+                f.protected_experts[(size_t) s.layer * f.experts + s.in] || f.protected_experts[(size_t) s.lout * f.experts + s.out]) {
+                std::printf("tier rank class: bad or protected expert in a swap\n");
+                return false;
+            }
+            if (i > 0 && got[i - 1].gain < s.gain) {
+                std::printf("tier rank class: swaps not in nonincreasing gain order\n");
+                return false;
+            }
+        }
+        ++checked;
+    }
+    if (checked == 0) { std::printf("tier rank class: no table checked\n"); return false; }
+    return true;
 }
 
 void randomize(Fixture& f, std::mt19937& rng, unsigned kind, unsigned resident_percent, bool with_peer) {
@@ -281,6 +330,7 @@ int main() {
         }
     }
     if (!snapshot_checks(bench_tables.front())) return 1;
+    if (!class_checks(bench_tables)) return 1;
     benchmark(bench_tables);
     std::printf("tier rank: %d ordered parity comparisons passed\n", compare.comparisons);
     return 0;
