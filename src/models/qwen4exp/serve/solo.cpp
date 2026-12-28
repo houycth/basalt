@@ -267,6 +267,10 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
 Result Engine::solo_kept(int keep) {
     std::string e;
     solo_kept_ = keep;
+    if (logit_hash)   // the same accepted-row hashes the batch windows print (concur9_logit_hash, for width_identity)
+        for (int r = 0; r < keep; ++r)
+            basalt::log::raw("LH %d %lld %016llx\n", solo_b_, (long long) (solo_pos_ + r),
+                             (unsigned long long) row_hash(0, r));
     if (solo_T_ > 1 && solo_own_) solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
     if (solo_rule_on_) solo_rule_.observe(solo_own_ ? solo_T_ - 1 : 0, solo_own_ ? keep - 1 : 0);
     if (solo_rule_on_ && solo_rule_.use_top1 && solo_T_ == 1) {   // a window without drafts: the target's confidence
