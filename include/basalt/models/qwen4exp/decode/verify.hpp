@@ -391,6 +391,8 @@ public:
     int64_t windows = 0;
     /// --profile: GPU stage times of the windows since the last call (ms per window), as one line; empty when off.
     std::string profile_report();
+    /// --profile: windows collected since the last profile_report call.
+    int64_t profile_windows() const { return prof_windows_; }
 
 private:
     struct WindowRecorder;

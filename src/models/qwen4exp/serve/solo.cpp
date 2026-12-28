@@ -253,6 +253,11 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     if (prioritize) loan_return_.state.end_window(drive.d.usage);
     if (loan_return_.state.active()) ++loan_return_.windows;
     if (!solo_early_err_.empty()) return {Status::Error, solo_early_err_};
+    // --profile: solo windows print their stage times at the batch cadence (every 256 windows)
+    if (ver.profile_windows() >= 256) {
+        const std::string pr = ver.profile_report();
+        if (!pr.empty()) basalt::log::raw("basalt serve GPU stages (ms/window):%s\n", pr.c_str());
+    }
     solo_T_ = r.n_tokens;
     solo_pos_ = r.pos;
     solo_own_ = r.drawn_drafts;
