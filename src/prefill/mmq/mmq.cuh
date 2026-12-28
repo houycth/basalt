@@ -691,6 +691,7 @@ struct mmq_args {
     int64_t ncols_max;
     int64_t ncols_opt; // value to optimize the tile size against, launch grid still uses ncols_max
     const char * const * x_ptrs = nullptr; // optional per-expert device pointer array
+    bool fixed_width = false; // fixed tile width, whole tiles: a row's bits do not depend on the launch's row count
 };
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config) {
@@ -758,7 +759,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     const int ntiles_dst = ntx * nty * ntzw;
     const int tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
     const int tiles_efficiency_percent = 100 * ntiles_dst / (nsm*tiles_nwaves);
-    const bool whole = tiles_efficiency_percent >= 90;
+    const bool whole = args.fixed_width || tiles_efficiency_percent >= 90;
     dim3 block_nums_stream_k(whole ? ntiles_dst : nsm, 1, 1);
     if (x_ptrs && whole && args.ids_dst && args.nsamples_y == 1 && args.nchannels_y <= warp_size) {
         // Reserve an extra tile per expert to cover unaligned boundaries. A single grid row means stream-k.
@@ -827,6 +828,15 @@ void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, 
 
     int J_best        = 0;
     int ntiles_J_best = INT_MAX;
+
+    if (args.fixed_width) {
+        constexpr int J = 64;
+        const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback);
+        if (config.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(config) <= smpbo) {
+            launch_mul_mat_q<type, J, fallback>(ctx, args, stream);
+            return;
+        }
+    }
 
     for (int J = 8; J <= 128 && ntiles_J_best > 1; J += 8) {
         const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback);

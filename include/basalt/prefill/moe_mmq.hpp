@@ -62,6 +62,9 @@ struct Product {
     int64_t ld_dst = 0;
     /// The rows MMQ sizes its tile against (it takes its smallest tile of at least this many); 0: max_rows.
     int64_t opt_rows = 0;
+    /// Width-invariant launch: a fixed tile width and whole tiles (the K reduction never split across blocks), so a
+    /// row's bits do not depend on the launch's row count.  Independent of the chunk width (see the width gate).
+    bool fixed_width = false;
     /// Optional device array of `n` weight matrix pointers (one per expert); when set, overrides `w` + `expert_bytes`.
     const void* const* w_ptrs = nullptr;
 };

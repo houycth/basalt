@@ -90,6 +90,15 @@ int Engine::init_prompt() {
     borrow = nullptr;
     borrow_bytes = 0;
     lend_first = -1;          // the first slot the prompt path may borrow (its largest chunk)
+    // The prompt chunk is the boundary of the GDN recurrence's 16-token chunks and the QSA union attention's 8-query
+    // tiles, so every non-final prompt chunk must be a multiple of 16: an explicit --prefill off that grid is rounded
+    // down (the auto grid is 256 tokens already) and the downgrade is logged, not silent.
+    if (!o.prefill_auto && o.prefill_chunk >= 32 && o.prefill_chunk % 16 != 0) {
+        const int64_t aligned = o.prefill_chunk / 16 * 16;
+        basalt::log::info("basalt serve", "prompt chunk %lld -> %lld tokens (aligned to the 16-token GDN / 8-query union grid)",
+                          (long long) o.prefill_chunk, (long long) aligned);
+        o.prefill_chunk = aligned;
+    }
 
     // a layer split reads long prompts faster in smaller chunks: each chunk borrows fewer expert-cache slots.
     // cap = 16896 tokens (66 x 256): a 16K prompt plus the chat template stays in one chunk

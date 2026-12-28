@@ -17,8 +17,12 @@ only and say so in their output (their LH rows are not a gate; a qwen4exp arm wi
 
 Knobs the plan moves with the width get pinned here: the prompt and conversation caches off (the conversation
 cache's root too), the short read off, no drafting, no measured-time decisions (`--reproducible`), and for qwen4exp
-packs the adaptive swaps. Flags restricted to qwen4exp are filtered by arch; everything after `--` is passed as
-given (a fixed tier `-- --expert-cache N`, a share `-- --prefill-cpu-share 0`).
+packs the adaptive swaps and the prompt CPU expert share (`--prefill-cpu-share 0`; with a share above zero the
+per-chunk streaming picks different experts for the CPU, whose rounding differs from the GPU's - a known chunk
+channel, documented in docs/precision/qwen4-35b-a3b-prefill.md - so the bitwise gate measures the GPU/dense/GDN/QSA
+path alone). Flags restricted to qwen4exp are filtered by arch; everything after `--` is passed as given (a fixed
+tier `-- --expert-cache N`). Explicit chunk widths are aligned by the engine to its 16-token GDN / 8-query union
+grid (e.g. 900 -> 896), logged as a downgrade and reported as an oddity by this tool.
 
 An arm's effective chunk is read back from its log - an explicit --prefill can still be halved to fit the expert
 caches, drop to a smaller step when its prompt buffers don't fit, or step down on the init retry - and printed,
@@ -52,7 +56,7 @@ PROMPTS = ("conv", "struct", "prose", "prefill")
 # 0.50) hashed the multi-chunk prompt differently; --reproducible plans on the driver's link rate, untimed,
 # so every start of one config is the same engine
 BASE = ["--max-context", "32768", "--prompt-cache", "0", "--prompt-cache-root", "0", "--conversation-cache-mib", "0",
-        "--short-read", "0", "--spec", "0", "--reproducible"]
+        "--short-read", "0", "--spec", "0", "--reproducible", "--prefill-cpu-share", "0"]
 PINNED = ["--adapt-swaps", "0", "--peer-adapt-swaps", "0"]
 # every chunk-bearing startup line the fork prints: the auto resolution, a downgrade that fits the caches (startup
 # or relend), the own-buffers step down (`a N-token chunk's prompt buffers need ...: M-token chunks`) and the init

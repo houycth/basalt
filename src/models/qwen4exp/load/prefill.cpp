@@ -32,6 +32,13 @@ int prefill(Context& context) {
     double prefill_batched_ms = 0;
     std::vector<std::pair<int32_t, int32_t>> lent;     // (residency index, slot) lent to the prompt path
     const int64_t n_batched = (o.prefill_until > 0 && o.prefill_until < n_prompt - 1) ? o.prefill_until : n_prompt - 1;
+    if (!o.prefill_auto && o.prefill_chunk >= 32 && o.prefill_chunk % 16 != 0) {
+        // align to the 16-token GDN chunks / 8-query union tiles (auto's grid is 256 tokens already)
+        const int64_t aligned = o.prefill_chunk / 16 * 16;
+        basalt::log::info("basalt generate", "prompt chunk %lld -> %lld tokens (aligned to the 16-token GDN / 8-query union grid)",
+                          (long long) o.prefill_chunk, (long long) aligned);
+        o.prefill_chunk = aligned;
+    }
     if (o.prefill_chunk > 0 && n_prompt > 1) {
         void* borrow = nullptr;
         uint64_t borrow_bytes = 0;
