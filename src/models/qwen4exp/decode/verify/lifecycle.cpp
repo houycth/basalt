@@ -364,8 +364,11 @@ void Verifier::prepare_device() {
     basalt::kernels::mid_chain_init();
     if (basalt::kernels::mid_ada_arch() && !basalt::kernels::mid_ada_device())
         basalt::log::info("basalt verify", "mid_chain ada: off (--exp mid_ada=%d; 0 runs the separate kernels)", mid_ada);
-    basalt::kernels::hc_read_ada_enable(exp_flag("hc_ada", 1) != 0);   // 0 hc8_gr's three kernels on 8.9
+    const bool hc_ada_on = exp_flag("hc_ada", 1) != 0;   // 0 hc8_gr's three kernels on 8.9
+    basalt::kernels::hc_read_ada_enable(hc_ada_on);
     basalt::kernels::hc_read_ada_init();
+    if (basalt::kernels::mid_ada_arch() && !hc_ada_on)
+        basalt::log::info("basalt verify", "hc_read_ada: off (--exp hc_ada=0 runs the three hc8 kernels)");
     {   // dense_sk_q8 on sm_89: the switch is read here, the capability query warmed now (outside any graph capture)
         const bool q8_ada = exp_flag("dense_sk_q8_ada", 1) != 0;
         basalt::kernels::dense_sk_q8_ada_enable(q8_ada);

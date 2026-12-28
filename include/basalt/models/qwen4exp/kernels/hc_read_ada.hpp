@@ -25,5 +25,7 @@ constexpr int kHcAdaStamps = 9;
 void hc_read_ada_test_stamps(unsigned long long* stamps, int ord);
 /// Tests only: the kernel's CTAs per SM the device can hold for n_tok tokens, and the shared memory one takes.
 int hc_read_ada_occupancy(int n_tok, int* smem_bytes);
+/// Tests only: as hc_read_ada_occupancy for the width n_embd (2048 or 2560).
+int hc_read_ada_occupancy_n(int n_embd, int n_tok, int* smem_bytes);
 
 }  // namespace basalt::kernels

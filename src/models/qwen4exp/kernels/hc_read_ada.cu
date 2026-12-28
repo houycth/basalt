@@ -27,7 +27,14 @@
 namespace basalt::kernels {
 namespace {
 
-constexpr int N = 2560, HC = 4, D = N * HC, LR = 320, G8 = 32;
+// the row width and hc low rank: Flash-Next's by default, or another shape's where a translation unit defines
+// HC_ADA_N / HC_ADA_LR / HC_ADA_KUPSF4 before including this file (hc_read_ada_a3b.cu)
+#ifndef HC_ADA_N
+#define HC_ADA_N 2560
+#define HC_ADA_LR 320
+#define HC_ADA_KUPSF4 2
+#endif
+constexpr int N = HC_ADA_N, HC = 4, D = N * HC, LR = HC_ADA_LR, G8 = 32;
 constexpr int MT = kFusedGrMaxT;
 constexpr int kThreads = 512, kGroup = kThreads / 2, kGroupWarps = kGroup / 32;
 constexpr int kDownWarps = 5;             // hc8_down's warps
@@ -38,13 +45,16 @@ constexpr int kPlaneF4 = 2 * (G8 / 4) * kLanes;   // float4 of a class per array
 constexpr int kUpChunks = LR / 4;         // a row of up in chunks of four values
 constexpr int kUpPasses = (kUpChunks + 31) / 32;
 constexpr int kUpQF4 = LR / 16;           // a row of up's codes in float4
-constexpr int kUpSF4 = 2;                 // a row of up's scales in float4
+constexpr int kUpSF4 = HC_ADA_KUPSF4;     // a row of up's scales in float4 (the hc8 copy's srow is kUpSF4 * 8 f16)
 constexpr int kUpColF4 = HC * (kUpQF4 + kUpSF4);
 constexpr int kSmemMin = 50 * 1024;       // two CTAs do not fit one SM
 constexpr int kSmemMax = 98 * 1024;
 constexpr unsigned long long kWaitNs = 200000000ull;   // a wait's bound
-// lo goes over the tile: (2 T + 1) planes hold T rows of it
-static_assert(D / G8 == 2 * kDownWarps * 32 && (kSplit & (kSplit - 1)) == 0 && 3 * kPlaneF4 * 4 >= LR, "class geometry");
+// lo goes over the tile: (2 T + 1) planes hold T rows of it.  The scale groups are 32 * kDownWarps to 64 * kDownWarps in
+// number: at 2560 both runs of every class are in range, at 2048 (256 groups) the second run of warps 3 and 4 is not,
+// and those threads take one group as hc8_down's do.
+static_assert(D / G8 > kDownWarps * 32 && D / G8 <= 2 * kDownWarps * 32 && D / G8 % 32 == 0 && (kSplit & (kSplit - 1)) == 0 &&
+              3 * kPlaneF4 * 4 >= LR, "class geometry");
 
 struct HcAdaArgs {
     const float* R[MT];
@@ -145,6 +155,9 @@ __device__ __forceinline__ void down_unit(const HcAdaArgs& p, int base, int w, i
         if (k < LR) { q[r] = p.qd + (size_t) k * D; s[r] = p.sd + (size_t) k * p.sd_row; }
         else { q[r] = p.qi + (size_t) (k - LR) * D; s[r] = p.si + (size_t) (k - LR) * p.si_row; }
     }
+    // the scale groups of a run past the row's end (2048: the second run of warps 3 and 4) contribute nothing
+    constexpr int GPR = D / G8;
+    const bool run_ok[2] = {32 * w < GPR, 32 * (w + kDownWarps) < GPR};
     // the weights of both groups first: their loads are in flight together
     uint4 qa[2][2], qb[2][2];
     uint16_t sh[2][2];
@@ -153,15 +166,22 @@ __device__ __forceinline__ void down_unit(const HcAdaArgs& p, int base, int w, i
         const int g = 32 * (w + kDownWarps * gi) + sb + kSplit * li;
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
-            const uint4* qp = reinterpret_cast<const uint4*>(q[r] + (size_t) g * G8);
-            qa[gi][r] = qp[0];
-            qb[gi][r] = qp[1];
-            sh[gi][r] = s[r][g];
+            if (run_ok[gi]) {
+                const uint4* qp = reinterpret_cast<const uint4*>(q[r] + (size_t) g * G8);
+                qa[gi][r] = qp[0];
+                qb[gi][r] = qp[1];
+                sh[gi][r] = s[r][g];
+            } else {
+                qa[gi][r] = make_uint4(0, 0, 0, 0);
+                qb[gi][r] = make_uint4(0, 0, 0, 0);
+                sh[gi][r] = 0;
+            }
         }
     }
     float dot[2][2][T];
 #pragma unroll
     for (int gi = 0; gi < 2; ++gi) {
+        if (!run_ok[gi]) continue;
         const int run = gi * (kPlaneF4 / 2) + li;
         float wq[2][G8];
 #pragma unroll
@@ -205,6 +225,7 @@ __device__ __forceinline__ void down_unit(const HcAdaArgs& p, int base, int w, i
         for (int t = 0; t < T; ++t) acc[r][t] = 0.0f;
 #pragma unroll
     for (int gi = 0; gi < 2; ++gi) {
+        if (!run_ok[gi]) continue;
         const int g = 32 * (w + kDownWarps * gi) + sb + kSplit * li, c = g * G8 / N;
         const float sc0 = f16f(sh[gi][0]), sc1 = f16f(sh[gi][1]);
 #pragma unroll
@@ -322,8 +343,13 @@ __global__ void __launch_bounds__(kThreads, 1) k_hc_ada(const __grid_constant__ 
             const int pl = i / kPlaneF4, off = i - pl * kPlaneF4;
             const int gi = off / (kPlaneF4 / 2), rest = off - gi * (kPlaneF4 / 2), li = rest / 8, j = rest - li * 8;
             const int g = 32 * (w + kDownWarps * gi) + sbt + kSplit * li, col = g * G8 + 4 * j;
+            float4* dst = sm + pl * kPlaneF4 + gi * (kPlaneF4 / 2) + j * kLanes + li;
+            if (32 * (w + kDownWarps * gi) >= D / G8) {   // a run past the row's end (2048: warps 3 and 4's second)
+                *dst = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                continue;
+            }
             const float* src = pl == 0 ? p.w_norm + col : pl <= T ? p.R[pl - 1] + col : p.bo[pl - T - 1] + col % N;
-            cp_async16(sm + pl * kPlaneF4 + gi * (kPlaneF4 / 2) + j * kLanes + li, src);
+            cp_async16(dst, src);
         }
         cp_async_commit();
         cp_async_wait();
@@ -334,6 +360,7 @@ __global__ void __launch_bounds__(kThreads, 1) k_hc_ada(const __grid_constant__ 
             for (int i = tid; i < T * kPlaneF4; i += kGroup) {
                 const int t = i / kPlaneF4, off = i - t * kPlaneF4;
                 const int gi = off / (kPlaneF4 / 2), rest = off - gi * (kPlaneF4 / 2);
+                if (32 * (w + kDownWarps * gi) >= D / G8) continue;
                 const int g = 32 * (w + kDownWarps * gi) + sbt + kSplit * (rest % kLanes);
                 const float wc = sw[t * HC + g * G8 / N];
                 float4 x = sm[(t + 1) * kPlaneF4 + off];
@@ -577,11 +604,8 @@ AdaDev& ada_dev() {
 bool al(const void* p, uintptr_t m) { return p != nullptr && ((uintptr_t) p & (m - 1)) == 0; }
 int grid_of(const AdaDev& d) { return g_test_grid > 0 ? g_test_grid : d.ctas; }
 
-}  // namespace
-
-void hc_read_ada_enable(bool on) { g_on = on; }
-
-void hc_read_ada_test_grid(int ctas) {
+// the per-translation-unit bodies (one row width each)
+static void ada_test_grid_impl(int ctas) {
     g_test_grid = ctas;
     AdaDev& d = ada_dev();   // the barrier's count is a multiple of the grid, and a new count starts the tags again
     cudaMemset(d.ctr, 0, 8);
@@ -589,11 +613,7 @@ void hc_read_ada_test_grid(int ctas) {
     cudaMemset(d.red, 0, (size_t) MT * (LR + HC) * kClasses * 8);
 }
 
-void hc_read_ada_test_stamps(unsigned long long* stamps, int ord) {
-    g_test_stamps = stamps == nullptr ? nullptr : stamps + (size_t) ord * grid_of(ada_dev()) * kHcAdaStamps;
-}
-
-void hc_read_ada_init() {
+static void ada_init_impl() {
     AdaDev& d = ada_dev();
     if (!g_on || !d.ada || d.ok) return;
     int dev = 0, sms = 0, optin = 0;
@@ -618,10 +638,11 @@ void hc_read_ada_init() {
         basalt::log::error("basalt", "hc_read_ada: FATAL: kernel initialisation failed (%s)", cudaGetErrorString(cudaGetLastError()));
         std::exit(1);
     }
-    basalt::log::info("basalt", "hc read: sm_89 kernel, %d CTAs of %d threads", d.ctas, kThreads);
+    basalt::log::info("basalt", "hc read: sm_89 kernel, %d CTAs of %d threads (n_embd %d, --exp hc_ada=0 runs the three kernels)",
+                      d.ctas, kThreads, N);
 }
 
-int hc_read_ada_occupancy(int n_tok, int* smem_bytes) {
+static int ada_occupancy_impl(int n_tok, int* smem_bytes) {
     int occ = 0;
     const int g = grid_of(ada_dev());
     if (smem_bytes != nullptr) *smem_bytes = ada_smem(n_tok, g);
@@ -629,7 +650,7 @@ int hc_read_ada_occupancy(int n_tok, int* smem_bytes) {
     return occ;
 }
 
-bool hc_read_ada_supported(const FusedGrArgs* a, int n_tok) {
+static bool ada_supported_impl(const FusedGrArgs* a, int n_tok) {
     const AdaDev& d = ada_dev();
     if (!g_on || !d.ok || a == nullptr || n_tok < 1 || n_tok > MT || grid_of(d) < kClasses) return false;
     Hc8View vd, vu, vi;
@@ -647,9 +668,9 @@ bool hc_read_ada_supported(const FusedGrArgs* a, int n_tok) {
     return true;
 }
 
-void hc_read_ada(const FusedGrArgs* a, int n_tok, void* stream) {
+static void ada_read_impl(const FusedGrArgs* a, int n_tok, void* stream) {
     AdaDev& d = ada_dev();
-    if (!hc_read_ada_supported(a, n_tok)) {
+    if (!ada_supported_impl(a, n_tok)) {
         basalt::log::error("basalt", "hc_read_ada: unsupported arguments or device");
         std::exit(1);
     }
@@ -685,5 +706,83 @@ void hc_read_ada(const FusedGrArgs* a, int n_tok, void* stream) {
         std::exit(1);
     }
 }
+
+}  // namespace
+
+#if defined(HC_ADA_VARIANT)
+void hc_read_ada_a3b_enable(bool on) { g_on = on; }
+void hc_read_ada_a3b_init() { ada_init_impl(); }
+void hc_read_ada_a3b_test_grid(int ctas) { ada_test_grid_impl(ctas); }
+void hc_read_ada_a3b_test_stamps(unsigned long long* stamps, int ord) {
+    g_test_stamps = stamps == nullptr ? nullptr : stamps + (size_t) ord * grid_of(ada_dev()) * kHcAdaStamps;
+}
+int hc_read_ada_a3b_occupancy(int n_tok, int* smem_bytes) { return ada_occupancy_impl(n_tok, smem_bytes); }
+bool hc_read_ada_a3b_supported(const FusedGrArgs* a, int n_tok) { return ada_supported_impl(a, n_tok); }
+void hc_read_ada_a3b_read(const FusedGrArgs* a, int n_tok, void* stream) { ada_read_impl(a, n_tok, stream); }
+#else
+void hc_read_ada_a3b_enable(bool on);
+void hc_read_ada_a3b_init();
+void hc_read_ada_a3b_test_grid(int ctas);
+void hc_read_ada_a3b_test_stamps(unsigned long long* stamps, int ord);
+int hc_read_ada_a3b_occupancy(int n_tok, int* smem_bytes);
+bool hc_read_ada_a3b_supported(const FusedGrArgs* a, int n_tok);
+void hc_read_ada_a3b_read(const FusedGrArgs* a, int n_tok, void* stream);
+
+void hc_read_ada_enable(bool on) {
+    g_on = on;
+    hc_read_ada_a3b_enable(on);
+}
+
+void hc_read_ada_test_grid(int ctas) {
+    ada_test_grid_impl(ctas);
+    hc_read_ada_a3b_test_grid(ctas);
+}
+
+void hc_read_ada_test_stamps(unsigned long long* stamps, int ord) {
+    g_test_stamps = stamps == nullptr ? nullptr : stamps + (size_t) ord * grid_of(ada_dev()) * kHcAdaStamps;
+    hc_read_ada_a3b_test_stamps(stamps, ord);
+}
+
+void hc_read_ada_init() {
+    ada_init_impl();
+    hc_read_ada_a3b_init();
+}
+
+int hc_read_ada_occupancy(int n_tok, int* smem_bytes) { return ada_occupancy_impl(n_tok, smem_bytes); }
+
+int hc_read_ada_occupancy_n(int n_embd, int n_tok, int* smem_bytes) {
+    return n_embd == 2048 ? hc_read_ada_a3b_occupancy(n_tok, smem_bytes)
+           : n_embd == 2560 ? ada_occupancy_impl(n_tok, smem_bytes) : 0;
+}
+
+// the row width from the 8-bit copy of w_down: this translation unit's (Flash-Next's) or the 2048-wide build's
+static int ada_width(const FusedGrArgs* a) {
+    if (a == nullptr) return 0;
+    Hc8View vd;
+    if (!hc8_view(a[0].w_down, vd)) return 0;
+    if (vd.cols == D) return 2560;
+    if (vd.cols == 8192) return 2048;
+    return 0;
+}
+
+bool hc_read_ada_supported(const FusedGrArgs* a, int n_tok) {
+    const int w = ada_width(a);
+    if (w == 2048) return hc_read_ada_a3b_supported(a, n_tok);
+    return w == 2560 && ada_supported_impl(a, n_tok);
+}
+
+void hc_read_ada(const FusedGrArgs* a, int n_tok, void* stream) {
+    const int w = ada_width(a);
+    if (w == 2048) {
+        if (!hc_read_ada_a3b_supported(a, n_tok)) {
+            basalt::log::error("basalt", "hc_read_ada: unsupported arguments or device");
+            std::exit(1);
+        }
+        hc_read_ada_a3b_read(a, n_tok, stream);
+        return;
+    }
+    ada_read_impl(a, n_tok, stream);
+}
+#endif
 
 }  // namespace basalt::kernels

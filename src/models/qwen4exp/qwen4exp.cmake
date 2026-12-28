@@ -59,6 +59,7 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/hc8_gr.cu
   src/models/qwen4exp/kernels/hc8_gr_unclustered.cu
   src/models/qwen4exp/kernels/hc_read_ada.cu
+  src/models/qwen4exp/kernels/hc_read_ada_a3b.cu
   src/models/qwen4exp/kernels/hc_fused_ada.cu
   src/models/qwen4exp/kernels/dmtp_ops.cu
   src/models/qwen4exp/kernels/dflash2_tap.cu

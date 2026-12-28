@@ -82,6 +82,162 @@ void fill_args(K::FusedGrArgs* fa, int T, const Set& w, const Bufs& b, bool appl
         a.mixed = b.mixed + (size_t) t * N;
     }
 }
+
+// Qwen4-35B-A3B's widths (2048 / hc_lr 256): bitwise against hc8_gr_read_multi for T 1..8, with and without the pending
+// write and the inject rows, R in place and apart, the device's grid and smaller ones; then the time per read in a graph
+// of 48 reads.
+int run_a3b(int iters, bool bench_only, int sms) {
+    constexpr int n = 2048, hc = 4, d = n * hc, lr = 256, tm = K::kFusedGrMaxT;
+    std::mt19937 rng(31);
+    struct Set { uint16_t *wd, *wu, *wi; float* wn; };
+    auto make_set = [&]() {
+        std::normal_distribution<float> nd(0.f, 1.f);
+        std::vector<uint16_t> wd((size_t) lr * d), wu((size_t) d * lr), wi((size_t) hc * d);
+        std::vector<float> wn(d);
+        for (auto& x : wd) x = bf16(0.02f * nd(rng));
+        for (auto& x : wu) x = bf16(0.05f * nd(rng));
+        for (auto& x : wi) x = bf16(0.02f * nd(rng));
+        for (auto& x : wn) x = 1.0f + 0.3f * nd(rng);
+        Set st{upload(wd), upload(wu), upload(wi), upload(wn)};
+        K::hc8_prepare(st.wd, lr, d);
+        K::hc8_prepare(st.wu, d, lr);
+        K::hc8_prepare(st.wi, hc, d);
+        return st;
+    };
+    auto zf = [&](size_t k) { return upload(std::vector<float>(k)); };
+    float* R0 = upload(randn((size_t) tm * d, 1.f, rng));
+    float *R = zf((size_t) tm * d), *Rb = zf((size_t) tm * d);
+    float* bo = upload(randn((size_t) tm * n, 0.5f, rng));
+    float *ip0 = upload(randn((size_t) tm * hc, 1.f, rng)), *ip1 = zf((size_t) tm * hc);
+    float *lo = zf((size_t) tm * lr), *rs = zf((size_t) tm * hc), *inj = zf((size_t) tm * hc), *mixed = zf((size_t) tm * n);
+    cudaStream_t s;
+    CK(cudaStreamCreate(&s));
+    auto fill = [&](K::FusedGrArgs* fa, int T, const Set& w, bool apply, bool apart, bool inject, const float* ip, float* io) {
+        for (int t = 0; t < T; ++t) {
+            K::FusedGrArgs& a = fa[t];
+            a = K::FusedGrArgs{};
+            a.R = R + (size_t) t * d;
+            a.R_out = (apart ? Rb : R) + (size_t) t * d;
+            a.apply = apply;
+            a.bo_prev = bo + (size_t) t * n;
+            a.inj_prev = ip + (size_t) t * hc;
+            a.w_norm = w.wn; a.w_down = w.wd; a.w_up = w.wu; a.w_inject = inject ? w.wi : nullptr;
+            a.eps = 1e-6f;
+            a.lo = lo + (size_t) t * lr;
+            a.rs = rs + (size_t) t * hc;
+            a.inject_out = io + (size_t) t * hc;
+            a.mixed = mixed + (size_t) t * n;
+        }
+    };
+    struct Out { const char* name; float* p; size_t per_row; };
+    const Out outs[] = {{"R", R, (size_t) d}, {"Rb", Rb, (size_t) d}, {"lo", lo, (size_t) lr}, {"rs", rs, (size_t) hc},
+                        {"inj", inj, (size_t) hc}, {"mixed", mixed, (size_t) n}};
+    constexpr size_t kOuts = sizeof(outs) / sizeof(outs[0]);
+    auto reset = [&] {
+        CK(cudaMemcpy(R, R0, (size_t) tm * d * 4, cudaMemcpyDeviceToDevice));
+        for (size_t k = 1; k < kOuts; ++k) CK(cudaMemset(outs[k].p, 0x7f, (size_t) tm * outs[k].per_row * 4));
+    };
+    auto snap = [&](int T) {
+        std::vector<std::vector<uint8_t>> v;
+        for (const Out& o : outs) {
+            std::vector<uint8_t> h(o.per_row * 4 * T);
+            CK(cudaMemcpy(h.data(), o.p, h.size(), cudaMemcpyDeviceToHost));
+            v.push_back(std::move(h));
+        }
+        return v;
+    };
+    const Set hot = make_set();
+    for (int T = 1; T <= tm; ++T) {
+        int smem = 0;
+        const int occ = K::hc_read_ada_occupancy_n(n, T, &smem);
+        std::printf("a3b 2048 T=%d: %d CTA(s) per SM at %d bytes of shared memory\n", T, occ, smem);
+    }
+    int bad = 0;
+    if (!bench_only) {
+        K::FusedGrArgs fa[tm];
+        for (const int gr : {0, 64, 20}) {
+            if (gr > sms) {
+                std::printf("a3b 2048 grid %d skipped: the card has %d SMs\n", gr, sms);
+                continue;
+            }
+            K::hc_read_ada_test_grid(gr);
+            for (const bool apply : {true, false}) for (const bool apart : {false, true}) for (const bool inject : {true, false}) {
+                if (apart && !apply) continue;
+                size_t tot = 0;
+                size_t perk[kOuts] = {};
+                for (int T = 1; T <= tm; ++T) {
+                    fill(fa, T, hot, apply, apart, inject, ip0, inj);
+                    if (!K::hc_read_ada_supported(fa, T)) { std::printf("a3b 2048 not supported: T=%d\n", T); ++bad; continue; }
+                    reset();
+                    if (!K::hc8_gr_read_multi(fa, T, n, hc, s)) { std::printf("a3b 2048: no three-kernel read\n"); return 1; }
+                    CK(cudaStreamSynchronize(s));
+                    const auto ref = snap(T);
+                    for (int it = 0; it < iters; ++it) {
+                        reset();
+                        K::hc_read_ada(fa, T, s);
+                        CK(cudaStreamSynchronize(s));
+                        const auto g = snap(T);
+                        for (size_t k = 0; k < kOuts; ++k)
+                            for (size_t j = 0; j < ref[k].size(); ++j) { const size_t df = ref[k][j] != g[k][j]; tot += df; perk[k] += df; }
+                    }
+                }
+                std::printf("a3b 2048 grid %3d apply %d R %s inject %d: T1-T%d x%d vs the three kernels: %zu differing bytes\n",
+                            gr, apply, apart ? "apart   " : "in place", inject, tm, iters, tot);
+                if (tot) {
+                    std::printf("  by output:");
+                    for (size_t k = 0; k < kOuts; ++k) std::printf(" %s %zu", outs[k].name, perk[k]);
+                    std::printf("\n");
+                }
+                bad += (int) std::min<size_t>(tot, 1000000);
+            }
+        }
+        K::hc_read_ada_test_grid(0);
+        if (K::wait_abort_code() != 0) { std::printf("a3b 2048 abort word %s\n", K::wait_abort_text(K::wait_abort_code()).c_str()); ++bad; }
+    }
+    std::vector<Set> cold;
+    for (int i = 0; i < 24; ++i) cold.push_back(make_set());
+    cudaEvent_t e0, e1;
+    CK(cudaEventCreate(&e0));
+    CK(cudaEventCreate(&e1));
+    auto time_graph = [&](bool ada, bool cold_run, int T) {
+        reset();
+        CK(cudaMemset(ip1, 0, (size_t) tm * hc * 4));
+        cudaGraph_t g;
+        cudaGraphExec_t ge;
+        CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
+        for (int i = 0; i < 48; ++i) {
+            K::FusedGrArgs fa[tm];
+            const Set& w = cold_run ? cold[(size_t) i % cold.size()] : hot;
+            fill(fa, T, w, true, false, true, i & 1 ? ip1 : ip0, i & 1 ? ip0 : ip1);
+            if (ada) K::hc_read_ada(fa, T, s);
+            else K::hc8_gr_read_multi(fa, T, n, hc, s);
+        }
+        CK(cudaStreamEndCapture(s, &g));
+        CK(cudaGraphInstantiate(&ge, g, 0));
+        for (int i = 0; i < 3; ++i) CK(cudaGraphLaunch(ge, s));
+        CK(cudaStreamSynchronize(s));
+        CK(cudaEventRecord(e0, s));
+        for (int i = 0; i < 20; ++i) CK(cudaGraphLaunch(ge, s));
+        CK(cudaEventRecord(e1, s));
+        CK(cudaEventSynchronize(e1));
+        float ms = 0;
+        CK(cudaEventElapsedTime(&ms, e0, e1));
+        CK(cudaGraphExecDestroy(ge));
+        CK(cudaGraphDestroy(g));
+        return 1e3 * ms / 20 / 48;
+    };
+    for (const int T : {1, 2, 3, 4, 5, 6, 7, 8}) for (const int cold_run : {1, 0}) {
+        const double t0 = time_graph(false, cold_run, T), a0 = time_graph(true, cold_run, T);
+        const double a1 = time_graph(true, cold_run, T), t1 = time_graph(false, cold_run, T);
+        const double three = (t0 + t1) / 2, ada = (a0 + a1) / 2;
+        std::printf("a3b 2048 T=%d %s (us per read, graph of 48): three kernels %.2f, kernel %.2f (%.1f%%)\n", T,
+                    cold_run ? "cold" : "hot ", three, ada, 100.0 * ada / three);
+    }
+    if (K::wait_abort_code() != 0) { std::printf("a3b 2048 abort word %s\n", K::wait_abort_text(K::wait_abort_code()).c_str()); ++bad; }
+    std::printf(bad == 0 ? "hc_read_ada_parity (a3b 2048): bitwise\n" : "hc_read_ada_parity (a3b 2048): %d differing\n", bad);
+    return bad != 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -266,6 +422,7 @@ int main(int argc, char** argv) {
         CK(cudaFree(sd));
     }
     if (K::wait_abort_code() != 0) { std::printf("abort word %s\n", K::wait_abort_text(K::wait_abort_code()).c_str()); ++bad; }
-    std::printf(bad == 0 ? "hc_read_ada_parity: bitwise\n" : "hc_read_ada_parity: %d differing\n", bad);
+    std::printf(bad == 0 ? "hc_read_ada_parity (2560): bitwise\n" : "hc_read_ada_parity (2560): %d differing\n", bad);
+    bad += run_a3b(iters, bench_only, sms);
     return bad != 0;
 }
