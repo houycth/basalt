@@ -581,6 +581,10 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
                     w.n_xres = (int) std::min<size_t>(dm_->xp.size(), (size_t) basalt::kernels::kDmMaxX);
                     for (int q = 0; q < w.n_xres; ++q)
                         w.xres[q] = dm_->xp[(size_t) q].shadow.data() + (size_t) next_l * (size_t) g.n_expert;
+                    // clear the previous job's pick record: if this job is stopped before warm_select runs, ready
+                    // still becomes 1 and a stale picked_layer/picked_n must not count hits for this layer
+                    w.picked_layer = (int) next_l;
+                    w.picked_n = 0;
                     w.arrive.store(0, std::memory_order_relaxed);
                     w.ready.store(0, std::memory_order_relaxed);
                     w.jobs.fetch_add(1, std::memory_order_relaxed);
