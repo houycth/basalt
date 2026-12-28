@@ -8,11 +8,13 @@
 
 namespace basalt::models::ergo {
 
-void ExpertProfile::open(int n_layers, int n_dense, int n_expert, std::string save_path, double save_minutes) {
+void ExpertProfile::open(int n_layers, int n_dense, int n_expert, std::string save_path, double save_minutes,
+                         std::string model_path) {
     n_layers_ = n_layers;
     n_dense_ = n_dense;
     n_expert_ = n_expert;
     save_path_ = std::move(save_path);
+    model_path_ = std::move(model_path);
     save_minutes_ = save_minutes;
     saved_at_ = Clock::now();
 }
@@ -75,7 +77,8 @@ void ExpertProfile::save(const ExpertUsage& usage, const PeerTier* peer, const C
     }
     if (!used) return;
     std::string err;
-    if (core::write_expert_profile(save_path_, n_layers_, n_expert_, core::rank_learned_profile(n_layers_, n_expert_, resident, heat, ranked_), err))
+    if (core::write_expert_profile(save_path_, model_path_, n_layers_, n_expert_,
+                                   core::rank_learned_profile(n_layers_, n_expert_, resident, heat, ranked_), err))
         basalt::log::info("basalt ergo", "expert profile saved to %s (%s)", save_path_.c_str(), why);
     else
         basalt::log::warn("basalt ergo", "the expert profile was not saved: %s", err.c_str());

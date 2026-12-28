@@ -17,13 +17,12 @@
 #include "stq_prompt_internal.cuh"
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::kernels::stq_detail {
 namespace {
@@ -39,7 +38,7 @@ constexpr float kI8WeightScale = 1.0f / 31.0f;
 
 void check_cuda_i8(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("museglimmer %s: %s", what, cudaGetErrorString(e));
 }
 
 __device__ __forceinline__ int sw128(int row, int byte) { return row * 128 + (byte ^ ((row & 7) << 4)); }
@@ -492,7 +491,7 @@ void run_swiglu_i8_impl(const StqDenseMat& gate, const StqDenseMat& up, const vo
 void stq_prompt_i8_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y, int64_t ld_y, int M,
                         const StqPromptScratch& sc, cudaStream_t st) {
     const bool use_wide = m.K > sc.max_e;
-    if (use_wide && m.K > sc.max_f) throw std::invalid_argument("stq_prompt_i8_gemm: K exceeds scratch");
+    if (use_wide && m.K > sc.max_f) basalt::throw_invalid("stq_prompt_i8_gemm: K exceeds scratch");
     int8_t* codes = use_wide ? sc.i8_down : sc.i8_in;
     float* inv = use_wide ? sc.inv_down : sc.inv_in;
     bk::launch_pdl(stq_prompt_i8_in_kernel, dim3((unsigned) (m.K / kHad), (unsigned) M), dim3(kHad), 0, st, x, x_bf16,

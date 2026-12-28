@@ -87,7 +87,7 @@ class ErgoParser:
 
     def finish(self) -> list[Event]:
         """End of generation: what is held is text; a call cut off mid-way is a call when its JSON is whole, else its
-        streamed arguments are closed (see frontend.JsonCall.cut_off)."""
+        streamed arguments stay open (see frontend.JsonCall.cut_off)."""
         out: list[Event] = []
         if self.state == "call":
             if not self.call.cut_off(out):

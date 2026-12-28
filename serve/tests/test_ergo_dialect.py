@@ -111,10 +111,10 @@ class Parse(unittest.TestCase):
         text = CALL_OPEN + '{"x":1}' + CALL_CLOSE
         self.assertEqual(parse(text, thinking=False)[0], [("content", text)])
 
-    def test_a_cut_call_is_closed_without_a_tool_call(self):
+    def test_a_cut_call_leaves_its_arguments_open_without_a_tool_call(self):
         got, streamed = parse(CALL_OPEN + '{"name":"get_weather","arguments":{"city":"Os', thinking=False)
         self.assertEqual(got, [])
-        self.assertEqual(json.loads(streamed[0]), {"city": "Os"})
+        self.assertEqual(streamed, ['{"city":"Os'])
 
     def test_a_whole_call_cut_before_its_close_is_a_call(self):
         got, _ = parse(CALL_OPEN + '{"name":"get_weather","arguments":{}}', thinking=False)

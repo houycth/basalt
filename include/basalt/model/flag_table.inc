@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 f8125e0a7479c28531df307f42eab0a06616d986b05953ca0385fa4ac930a376
+// table sha256 619912ca996d71680566f98b7b340cb51afa4891c114062c750bb760a43eeb18
 // models sha256 680d58b9b0b459a2cf644ea59344bab307f330b794ab476fd40f3e7bd2565343
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -63,8 +63,8 @@ BASALT_FLAG(exact_tail, "--exact-tail", I64, true, false, 0x0, 0x0, 0, "", "", "
 BASALT_FLAG(exp, "--exp", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(expert_cache, "--expert-cache", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(expert_profile, "--expert-profile", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(expert_profile_save, "--expert-profile-save", String, false, false, 0x801, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(expert_profile_save_every, "--expert-profile-save-every", F64, false, false, 0x801, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(expert_profile_save, "--expert-profile-save", String, false, false, 0x803, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(expert_profile_save_every, "--expert-profile-save-every", F64, false, false, 0x803, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(force_zero_doorbell, "--force-zero-doorbell", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(gap_warnings, "--gap-warnings", Custom, true, true, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(gpu, "--gpu", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
@@ -84,7 +84,7 @@ BASALT_FLAG(keep_sleep_ram, "--keep-sleep-ram", Switch, true, false, 0x0, 0x0, 0
 BASALT_FLAG(kv, "--kv", String, false, false, 0x6ff, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(kv_disk, "--kv-disk", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(kv_pool, "--kv-pool", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(kv_resident, "--kv-resident", Custom, false, false, 0x40d, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(kv_resident, "--kv-resident", Custom, false, false, 0x60d, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(late_edit_checkpoint, "--late-edit-checkpoint", Switch, false, false, 0x600, 0x0, 0, "", "", "basalt")
 BASALT_FLAG_COMMAND(list_flags, "--list-flags")
 BASALT_FLAG(max_context, "--max-context", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")

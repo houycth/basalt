@@ -8,6 +8,7 @@
 #include "stq_prompt_internal.cuh"
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -16,7 +17,6 @@
 #include <algorithm>
 #include <atomic>
 #include <mutex>
-#include <stdexcept>
 #include <string>
 
 namespace basalt::kernels {
@@ -28,7 +28,7 @@ using namespace stq_detail;
 
 void check_cuda(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("%s: %s", what, cudaGetErrorString(e));
 }
 
 // Requested mode (-1: legacy default, resolved per device as Mxfp8All on Blackwell and Fp16 elsewhere, so an unset
@@ -480,15 +480,15 @@ __global__ void __launch_bounds__(kHad) stq_prompt_swiglu_strip_kernel(const flo
 }
 
 void validate_prompt_mat(const StqDenseMat& m, int M, const StqPromptScratch& sc) {
-    if (!m.trellis || !m.suh || !m.svh) throw std::invalid_argument("stq_prompt: null matrix pointer");
+    if (!m.trellis || !m.suh || !m.svh) basalt::throw_invalid("stq_prompt: null matrix pointer");
     if (m.rows <= 0 || m.K <= 0 || m.rows % kHad != 0 || m.K % kHad != 0)
-        throw std::invalid_argument("stq_prompt: shape not divisible by 128");
+        basalt::throw_invalid("stq_prompt: shape not divisible by 128");
     if (m.rate_n < 24 || m.rate_n > 64 || (m.rate_n & 1))
-        throw std::invalid_argument("stq_prompt: invalid PAIR1 rate_n");
-    if (m.window != 16 && m.window != 18) throw std::invalid_argument("stq_prompt: window must be 16 or 18");
+        basalt::throw_invalid("stq_prompt: invalid PAIR1 rate_n");
+    if (m.window != 16 && m.window != 18) basalt::throw_invalid("stq_prompt: window must be 16 or 18");
     if (m.window == 18 && (m.rate_n < 44 || m.rate_n > 64))
-        throw std::invalid_argument("stq_prompt: W18 rate_n outside 44..64");
-    if (M < 1 || M > sc.max_rows) throw std::invalid_argument("stq_prompt: M outside 1..max_rows");
+        basalt::throw_invalid("stq_prompt: W18 rate_n outside 44..64");
+    if (M < 1 || M > sc.max_rows) basalt::throw_invalid("stq_prompt: M outside 1..max_rows");
 }
 
 template<bool ACC_F16>
@@ -644,7 +644,7 @@ void stq_set_prompt_mode(StqPromptMode mode) {
 void stq_rms_norm_f32(const float* x, const float* w, float eps, int rows, int width, float* out, void* stream) {
     if (rows <= 0) return;
     if (width <= 0 || width > kNormHeld * kNormThreads)
-        throw std::invalid_argument("stq_rms_norm_f32: width outside 1..8192");
+        basalt::throw_invalid("stq_rms_norm_f32: width outside 1..8192");
     bk::launch_pdl(stq_rms_norm_f32_kernel, dim3((unsigned) rows), dim3(kNormThreads), 0,
                    static_cast<cudaStream_t>(stream), x, w, eps, width, out);
     check_cuda("stq_rms_norm_f32");
@@ -665,9 +665,9 @@ void stq_prompt_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y,
         return;
     }
     if (mode == StqPromptMode::Fp8)
-        throw std::runtime_error("museglimmer stq_prompt: fp8 path was not selected by the MMA probe");
+        basalt::throw_runtime("museglimmer stq_prompt: fp8 path was not selected by the MMA probe");
     const bool use_wide = m.K > sc.max_e;
-    if (use_wide && m.K > sc.max_f) throw std::invalid_argument("stq_prompt_gemm: K exceeds scratch");
+    if (use_wide && m.K > sc.max_f) basalt::throw_invalid("stq_prompt_gemm: K exceeds scratch");
     __half* hi = reinterpret_cast<__half*>(use_wide ? sc.hi_down : sc.hi_in);
     float* inv = use_wide ? sc.inv_down : sc.inv_in;
     bk::launch_pdl(stq_prompt_in_kernel, dim3((unsigned) (m.K / kHad), (unsigned) M), dim3(kHad), 0, st, x, x_bf16,
@@ -687,7 +687,7 @@ void stq_prompt_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const voi
     validate_prompt_mat(gate, M, sc);
     validate_prompt_mat(up, M, sc);
     if (gate.rows != up.rows || gate.K != up.K || gate.K > sc.max_e)
-        throw std::invalid_argument("stq_prompt_swiglu: gate/up shape or scratch mismatch");
+        basalt::throw_invalid("stq_prompt_swiglu: gate/up shape or scratch mismatch");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     const StqPromptMode mode = effective_prompt_mode();
     if (mode == StqPromptMode::Mxfp8All || mode == StqPromptMode::Hybrid) {
@@ -699,7 +699,7 @@ void stq_prompt_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const voi
         return;
     }
     if (mode == StqPromptMode::Fp8)
-        throw std::runtime_error("museglimmer stq_prompt: fp8 path was not selected by the MMA probe");
+        basalt::throw_runtime("museglimmer stq_prompt: fp8 path was not selected by the MMA probe");
     run_swiglu_strips_fp16(gate, up, x, x_bf16, nullptr, 0.f, M, y_f32, act_h, nullptr, nullptr, nullptr, sc, st,
                            mode == StqPromptMode::Fp16Acc);
 }
@@ -711,7 +711,7 @@ void stq_prompt_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDen
     validate_prompt_mat(up, M, sc);
     validate_prompt_mat(down, M, sc);
     if (gate.rows != up.rows || gate.K != up.K || down.K != gate.rows || gate.K > sc.max_e || down.K > sc.max_f)
-        throw std::invalid_argument("stq_prompt_mlp: gate/up/down shape or scratch mismatch");
+        basalt::throw_invalid("stq_prompt_mlp: gate/up/down shape or scratch mismatch");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     const StqPromptMode mode = effective_prompt_mode();
     if (mode == StqPromptMode::Mxfp8All || mode == StqPromptMode::Hybrid) {
@@ -723,7 +723,7 @@ void stq_prompt_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDen
         return;
     }
     if (mode == StqPromptMode::Fp8)
-        throw std::runtime_error("museglimmer stq_prompt: fp8 path was not selected by the MMA probe");
+        basalt::throw_runtime("museglimmer stq_prompt: fp8 path was not selected by the MMA probe");
     const bool acc_f16 = mode == StqPromptMode::Fp16Acc;
     __half* hi_down = reinterpret_cast<__half*>(sc.hi_down);
     run_swiglu_strips_fp16(gate, up, x, x_bf16, nullptr, 0.f, M, nullptr, nullptr, down.suh, hi_down, sc.inv_down, sc, st,
@@ -745,7 +745,7 @@ void stq_prompt_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const S
     validate_prompt_mat(down, M, sc);
     if (gate.rows != up.rows || gate.K != up.K || down.K != gate.rows || gate.K > sc.max_e || down.K > sc.max_f ||
         gate.K > kNormHeld * kNormThreads)
-        throw std::invalid_argument("stq_prompt_norm_mlp: shape or scratch mismatch");
+        basalt::throw_invalid("stq_prompt_norm_mlp: shape or scratch mismatch");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     const StqPromptMode mode = effective_prompt_mode();
     if (mode == StqPromptMode::Mxfp8All || mode == StqPromptMode::Hybrid) {
@@ -757,7 +757,7 @@ void stq_prompt_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const S
         return;
     }
     if (mode == StqPromptMode::Fp8)
-        throw std::runtime_error("museglimmer stq_prompt: fp8 path was not selected by the MMA probe");
+        basalt::throw_runtime("museglimmer stq_prompt: fp8 path was not selected by the MMA probe");
     const bool acc_f16 = mode == StqPromptMode::Fp16Acc;
     __half* hi_down = reinterpret_cast<__half*>(sc.hi_down);
     run_swiglu_strips_fp16(gate, up, x, false, norm_w, eps, M, nullptr, nullptr, down.suh, hi_down, sc.inv_down, sc, st,

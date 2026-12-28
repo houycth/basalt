@@ -6,11 +6,11 @@
 #include "ops_internal.hpp"
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_runtime.h>
 
 #include <atomic>
-#include <stdexcept>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -143,7 +143,7 @@ void gdp_scan_prompt_ada(const float* conv, int64_t ld, const float* ab, int64_t
     case 2: go(gdp_scan_prompt_ada_kernel<2>, 2); break;
     case 3: go(gdp_scan_prompt_ada_kernel<3>, 3); break;
     case 4: go(gdp_scan_prompt_ada_kernel<4>, 4); break;
-    default: throw std::runtime_error("mistral5 gdp_scan_prompt: 1 to 4 Householder steps");
+    default: basalt::throw_runtime("mistral5 gdp_scan_prompt: 1 to 4 Householder steps");
     }
 }
 

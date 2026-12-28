@@ -7,6 +7,7 @@
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
+#include "basalt/prefill/fp8_gemm.hpp"
 #include "basalt/kernels/fp8_gemm.hpp"
 
 #include <cuda_runtime.h>
@@ -63,15 +64,18 @@ int main() {
     std::vector<float> wf((size_t) D * LR);
     for (auto& v : wf) v = 0.05f * nd(rng);
     float* dwf = nullptr;
+    void* dwact = nullptr;
     uint8_t* dwq = nullptr;
     float* dws = nullptr;
     uint16_t* dws16 = nullptr;
     cudaMalloc((void**) &dwf, wf.size() * 4);
-    cudaMalloc((void**) &dwq, wf.size());
-    cudaMalloc((void**) &dws, (size_t) D * 4);
+    const size_t wact_bytes = P::fp8::act_bytes(D, LR);
+    cudaMalloc(&dwact, wact_bytes);
+    dwq = (uint8_t*) dwact;
+    dws = P::fp8::act_scales(dwact, D, LR);
     cudaMalloc((void**) &dws16, (size_t) D * 2);
     cudaMemcpy(dwf, wf.data(), wf.size() * 4, cudaMemcpyHostToDevice);
-    K::fp8_a8_quantize_f32(dwf, LR, D, dwq, dws, st);
+    P::fp8::quantize(dwf, D, LR, LR, dwact, st);
     std::vector<float> sh((size_t) D);
     cudaMemcpyAsync(sh.data(), dws, sh.size() * 4, cudaMemcpyDeviceToHost, st);
     cudaStreamSynchronize(st);
@@ -145,7 +149,7 @@ int main() {
                     worst, ref, rel);
         cudaFree(dlo); cudaFree(dR); cudaFree(drs); cudaFree(dwn); cudaFree(dmix); cudaFree(dplane);
     }
-    cudaFree(dwq); cudaFree(dws); cudaFree(dws16); cudaFree(dwf);
+    cudaFree(dwact); cudaFree(dws16); cudaFree(dwf);
 
     // ---- hc_read_f8: the norm, the injection logits and the E4M3 image of the normed rows
     for (int T : {1, 7, 33}) {

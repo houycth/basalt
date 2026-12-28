@@ -3,6 +3,7 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include "basalt/core/pinned.hpp"
 #include "basalt/core/loader.hpp"
@@ -18,7 +19,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -444,7 +444,7 @@ void FileExpertSource::close() {
     layer_blob_bytes_.clear();
     expert_bytes_.clear();
     expert_off_.clear();
-    reads_ = 0;
+    reads_.store(0, std::memory_order_relaxed);
 }
 
 
@@ -634,7 +634,7 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
             file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
         if (complement_ready_ && result != nullptr) file_reads_.fetch_add(1, std::memory_order_relaxed);
     }
-    if (result != nullptr) ++reads_;
+    if (result != nullptr) reads_.fetch_add(1, std::memory_order_relaxed);
     return result;
 }
 

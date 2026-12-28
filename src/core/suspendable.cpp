@@ -7,7 +7,7 @@
 #include "basalt/platform/memory.hpp"
 
 #include <algorithm>
-#include <chrono>
+#include "basalt/platform/clock.hpp"
 #include <mutex>
 #include <vector>
 

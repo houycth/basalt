@@ -9,7 +9,7 @@
 
 #include <cuda_runtime.h>
 
-#include <chrono>
+#include "basalt/platform/clock.hpp"
 #include <cstdint>
 #include <string>
 #include <vector>

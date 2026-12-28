@@ -9,6 +9,7 @@
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_read_ada.hpp"
 #include "basalt/kernels/wait_abort.hpp"
+#include "basalt/kernels/wait_abort_text.hpp"
 
 #include <cuda_runtime.h>
 

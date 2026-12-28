@@ -8,6 +8,7 @@
 #include "media_cache.hpp"
 #include "prompt_parts.hpp"
 #include "prompt_window.hpp"
+#include "sfx_sync_task.hpp"
 #include "decode_loop.hpp"
 #include "basalt_version.h"
 #include "basalt/core/checkpoint_transfer.hpp"
@@ -30,13 +31,13 @@
 #include <cerrno>
 #include <iterator>
 #include <limits>
-#include <sstream>
 #include <thread>
 
 namespace basalt::program::serve {
 
 constexpr int32_t kEmbeddingsMagic = 0x31455653;
 constexpr int32_t kMediaMagic = 0x31495653;
+constexpr int32_t kMediaHandle = 0x31485653;
 
 /// What a request's embeddings file has ahead of a picture's record or a video's `parts` records: its identity, which
 /// stands for the rows in the conversation's picture keys. With `rows` > 0 no records follow: each part is `rows` rows
@@ -75,9 +76,12 @@ public:
     int init_before_input() override;
     std::string identity_words() const;
     int init_after_input() override;
+    void at_exit() override { sessions_[0]->end_serving(); }
     void print_info() override;
     bool prompt_window_ready();
     bool read_window_ready();
+    /// Beside a chunk: a STOP ends the read, not the running slots, so their windows go on until the chunk does.
+    bool beside_window_ready();
     bool next_batch_window() override;
     bool swap_out(int b);
     bool swap_in(int b);
@@ -174,12 +178,13 @@ public:
     bool park_refused(int b) const {
         return b >= 0 ? bs[(size_t) b].park_noted == bs[(size_t) b].idle_busy : solo_park_noted == solo_idle_busy;
     }
+    uint64_t idle_kv_bytes(int slot) const;
     bool pool_park(int b, bool yield, bool* failed = nullptr, int requester = -1);
     bool pool_trim_partials(int b);
     bool release_partials(int b);
-    basalt::model::Result pool_admit(int b, int64_t positions);
-    basalt::model::Result pool_back(int b, int64_t positions, bool solo, bool force_yield = false);
-    bool pool_yield(int b, int64_t positions, bool solo, bool& failed);
+    basalt::model::Result pool_admit(int b, int64_t positions, int64_t prompt_tokens = 0);
+    basalt::model::Result pool_back(int b, int64_t positions, bool solo, bool force_yield = false, int64_t prompt_tokens = 0);
+    bool pool_yield(int b, int64_t positions, bool solo, bool& failed, int64_t prompt_tokens = 0);
     bool expire_idle_conversations() override;
     bool pool_yield_read(int b, int64_t tokens);
     int pool_waiting() const;
@@ -243,6 +248,8 @@ public:
     int draft_window();
     int64_t most_rows() const;
     void lookup_window(int& T, bool& from_sfx, int& sfx_match);
+    /// Its copies count as sampled ones in the policy.
+    bool sampled_copies() const { return !req_sp.greedy; }
     void fill_drafts(int T, bool from_sfx);
     bool window_held() const { return false; }
     bool is_tree_draft() const { return n_draft_ > 0 && conf_[0] > 1.5f; }
@@ -281,6 +288,7 @@ public:
     template <class After>
     bool draft_next(int T, int a, int e0, bool series, bool grammar_window, bool will_draft, bool seed_slot, After& after_launch) {
         n_draft_ = 0;
+        n_draft_neural_ = 0;
         hybrid_drafts_ = false;
         drafter_before_ = drafter_after_;
         drafter_after_ = false;
@@ -294,7 +302,7 @@ public:
             int pre_match = 0;
             const int pre_k = rt_.sfx->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), max_window() - 1, sbuf_.data(), &pre_match);
             if (rt_.sfx->replaces_launch(pre_match, pre_k, max_window(),
-                                         rt_.policy->lookup_rate(pre_match) >= 0.90, grammar_window)) {
+                                         rt_.policy->lookup_rate(pre_match, sampled_copies()) >= 0.90, grammar_window)) {
                 if (draft_log_ != nullptr) {   // --draft-log: one line per skipped drafter launch (the K counter)
                     std::fprintf(draft_log_, "K %d %d %d\n", pre_match, pre_k, max_window());
                 }
@@ -334,17 +342,22 @@ public:
             runtime_.err = r.message;
             return false;
         }
+        n_draft_neural_ = n_draft_;
         // Hybrid drafter -> suffix continuation: when confident drafts re-enter verbatim prompt text after an edit,
         // extend the window up to max_window() - 1 using the suffix index.
         if (rt_.sfx && ppl == nullptr && n_draft_ >= 4 && n_draft_ < max_window() - 1) {
             double joint = 1.0;
             for (int i = 0; i < n_draft_; ++i) joint *= (double) conf_[(size_t) i];
-            if (joint >= 0.60) {
+            const bool sampled_req = !(req_sp.greedy || req_temperature <= 0.0f);
+            const bool allow_tail = !sampled_req ||
+                                    rt_.policy->window(conf_.data(), n_draft_neural_, /*causal=*/true) >=
+                                        std::min(n_draft_neural_ + 1, rt_.policy->max_t());
+            if (joint >= 0.60 && allow_tail) {
                 int tail_match = 0;
                 const int ext = rt_.sfx->propose_after(drafts_.data(), (size_t) n_draft_, max_window() - 1 - n_draft_,
                                                        drafts_.data() + n_draft_, &tail_match);
                 if (ext > 0 && tail_match >= 6) {
-                    const float q = (float) rt_.policy->lookup_rate(tail_match);
+                    const float q = (float) rt_.policy->lookup_rate(tail_match, sampled_copies());
                     for (int j = 0; j < ext; ++j) conf_[(size_t) (n_draft_ + j)] = q;
                     n_draft_ += ext;
                     hybrid_drafts_ = true;
@@ -370,11 +383,12 @@ public:
 
 private:
     Flow prepare_image() override;
-    void shift_media(int64_t delta) override {
-        for (Block& b : blocks_) b.at += delta;
+    void place_media() override {
+        for (size_t i = 0; i < blocks_.size(); ++i) blocks_[i].at = runtime_.req_imgs[i].start;
     }
-    int64_t held_tokens();
+    int64_t held_tokens(int* source = nullptr);
     std::string rows_needed(int64_t from) const;
+    void pass_blocks(bool rows);
     Flow admit_room() override;
     Flow decode() override;
     Flow complete_begin() override;
@@ -385,6 +399,7 @@ private:
     bool checkpoint_mount(const ConvCheckpoint& c) override;
     Flow set_sampling() override;
     Flow read_to(int64_t to) override;
+    void limit_parts() override;
     Flow read_windows(int64_t to, int fw);
     basalt::model::Result read_beside(basalt::model::PrefillRequest& pr, bool& failed);
     bool yield_admission();
@@ -397,6 +412,8 @@ private:
     void adopt_checkpoints() override { runtime_.checks = std::move(incoming->checkpoints); }
     bool slot_leave() override { rt_.set_active(0); return true; }
     void slot_set_sampling(int slot) override { rt_.set_slot_sampling(slot, req_sp); }
+    void prompt_sfx_begin() override;
+    void prompt_sfx_end() override;
     Flow prompt_end() override;
     bool turn_checkpoint_at_last_token() const override { return true; }
     int64_t prompt_checkpoint_rows() const override { return rt_.check_pool > 0 ? rt_.session().prompt_checkpoint_rows() : 0; }
@@ -417,15 +434,19 @@ private:
     bool hybrid_drafts_ = false;   // the window's drafts are the drafter's (fill_drafts), not a lookup proposal
     bool drafter_before_ = false, drafter_after_ = false;   // the drafter ran before this round's window, after it
     std::vector<int32_t> drafts_, sbuf_;
+    basalt::spec::WideCopy wide_copy_;   // how wide the request's copies go while it samples or a grammar holds it
     std::vector<float> conf_, window_conf_;
     int n_draft_ = 0;
+    int n_draft_neural_ = 0;
     FILE* draft_log_ = nullptr;
     basalt::model::ModelSession::ExpertCounts counts0_;
     basalt::model::Result round_;   // the round TierStep ran before the window
     std::string error_;
     bool refused_ = false;   // the last window was refused (Status::Refused): the request ends, the engine serves on
     size_t next_block_ = 0;
+    int64_t late_media_[2] = {-1, -1};   ///< media checkpoints the read goes past and saves behind its end, ascending
     double live_ms_ = -1e9;
+    SfxSyncTask sfx_sync_{};
 };
 
 }  // namespace basalt::program::serve

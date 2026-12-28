@@ -30,7 +30,7 @@
 #include <cstring>
 #include <random>
 #include <array>
-#include <chrono>
+#include "basalt/platform/clock.hpp"
 #include <string>
 #include <vector>
 

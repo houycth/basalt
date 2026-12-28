@@ -2,6 +2,7 @@
 // reference on the decoded codes and their scales, and a token's rows bit for bit when its token count changes.  The
 // TMA forms run from compute capability 9.0, the Ada ones below it: both are the same contract.  Exit 77 without a GPU.
 #include "basalt/kernels/fp8_gemm.hpp"
+#include "basalt/prefill/fp8_gemm.hpp"
 
 #include <cuda_runtime.h>
 
@@ -43,22 +44,20 @@ float from_bf16(uint16_t v) { return std::bit_cast<float>((uint32_t) v << 16); }
 
 // a plane's codes and scales through the library's own quantizer (one FP32 scale a row, amax / 448)
 void quantize(const std::vector<float>& x, int rows, int K, std::vector<uint8_t>& codes, std::vector<float>& scales) {
+    namespace P = basalt::prefill::fp8;
     float* dX = nullptr;
-    uint8_t* dC = nullptr;
-    float* dS = nullptr;
+    void* dA = nullptr;
     ck(cudaMalloc(&dX, x.size() * 4), "malloc quantize in");
     ck(cudaMemcpy(dX, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "copy quantize in");
-    ck(cudaMalloc(&dC, (size_t) rows * K), "malloc codes");
-    ck(cudaMalloc(&dS, (size_t) rows * 4), "malloc scales");
-    basalt::kernels::fp8_a8_quantize_f32(dX, K, rows, dC, dS, nullptr);
+    ck(cudaMalloc(&dA, P::act_bytes(rows, K)), "malloc quantize act");
+    P::quantize(dX, rows, K, K, dA, nullptr);
     ck(cudaDeviceSynchronize(), "quantize");
     codes.resize((size_t) rows * K);
     scales.resize((size_t) rows);
-    ck(cudaMemcpy(codes.data(), dC, codes.size(), cudaMemcpyDeviceToHost), "copy codes");
-    ck(cudaMemcpy(scales.data(), dS, scales.size() * 4, cudaMemcpyDeviceToHost), "copy scales");
+    ck(cudaMemcpy(codes.data(), dA, codes.size(), cudaMemcpyDeviceToHost), "copy codes");
+    ck(cudaMemcpy(scales.data(), P::act_scales(dA, rows, K), scales.size() * 4, cudaMemcpyDeviceToHost), "copy scales");
     ck(cudaFree(dX), "free quantize in");
-    ck(cudaFree(dC), "free codes");
-    ck(cudaFree(dS), "free scales");
+    ck(cudaFree(dA), "free quantize act");
 }
 
 void run(const uint8_t* codes_w, const uint16_t* bf16_scales, int rows, int K, int tokens, const std::vector<uint8_t>& xcodes,

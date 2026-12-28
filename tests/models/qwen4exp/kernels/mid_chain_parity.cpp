@@ -9,7 +9,7 @@
 // dense_tc_parity and dec_gdn_parity.
 //
 //     build/mid_chain_parity [iters] [--hold <ms>]
-//     build/mid_chain_parity --a3b-bench [--i8]   (timing only, Qwen4-35B-A3B's widths: see a3b_bench)
+//     build/mid_chain_parity --a3b-bench [--i8 | --qkv <type>]   (timing only, Qwen4-35B-A3B's widths: see a3b_bench)
 //     build/mid_chain_parity --a3b-parity  (bitwise against the replaced kernels at Qwen4-35B-A3B's widths: see a3b_parity)
 //
 // --hold: one launch with enough SMs held by another stream's kernel for <ms> (as a host-gated spin kernel beside it
@@ -23,13 +23,16 @@
 
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/wait_abort_text.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
+#include "basalt/kernels/stamps.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/kernels/wait_abort.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_runtime.h>
 
@@ -39,7 +42,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <chrono>
 #include <cstring>
 #include <random>
 #include <string>
@@ -499,11 +501,13 @@ static int a3b_parity() {
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    bool a3b_bench_on = false, a3b_parity_on = false, i8 = false;
+    bool a3b_bench_on = false, a3b_parity_on = false;
+    int a3b_ty = 14, a3b_tq = 14;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--a3b-bench") == 0) a3b_bench_on = true;
         if (std::strcmp(argv[i], "--a3b-parity") == 0) a3b_parity_on = true;
-        if (std::strcmp(argv[i], "--i8") == 0) i8 = true;
+        if (std::strcmp(argv[i], "--i8") == 0) a3b_ty = a3b_tq = K::kNativeI8Row;
+        if (std::strcmp(argv[i], "--qkv") == 0 && i + 1 < argc) a3b_tq = std::atoi(argv[i + 1]);
     }
     const int iters = argc > 1 ? std::atoi(argv[1]) : 20;
     int hold_ms = -1;
@@ -523,7 +527,7 @@ int main(int argc, char** argv) {
             return ada_main(iters);
         }
     }
-    if (a3b_bench_on) return a3b_bench(i8 ? K::kNativeI8Row : 14);
+    if (a3b_bench_on) return a3b_bench(a3b_ty, a3b_tq);
     if (a3b_parity_on) return a3b_parity();
     K::hc_fused_init();
     K::mid_chain_init();
@@ -971,7 +975,7 @@ int main(int argc, char** argv) {
     }
     // the phase ledger of mid_chain (cold weights, a graph of distinct layers with PDL, the stamping instances): times in us
     // from the first CTA's pass of the grid-dependency wait, medians over the layers; first / median / last over the CTAs
-    if (sms >= K::kMidStampCtas) {   // the ledger's roles are those of the full-size grid
+    if (K::kKernelStamps && sms >= K::kMidStampCtas) {   // the ledger's roles are those of the full-size grid
         using K::kMidStampCtas;
         using K::kMidStampPts;
         const int NL = 48;
