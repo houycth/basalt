@@ -144,4 +144,10 @@ void settle_trades(int32_t* table, int32_t n, const std::vector<IssuedTrade>& is
 /// leaves the cache for the read, and the decoding slots compute every expert where they did before it.
 bool own_buffers_fit(uint64_t free_bytes, uint64_t reserve_bytes, uint64_t need_bytes);
 
+/// Leave room above the reserve for other slots' KV growth or a multi-chunk read's layer-grouped staging.
+/// A single chunk in the only slot needs neither.
+inline uint64_t own_headroom(int64_t slots, int64_t tokens, int64_t chunk) {
+    return slots <= 1 && tokens <= chunk ? 128ull << 20 : 1ull << 30;
+}
+
 }  // namespace basalt::models::qwen4exp::serve

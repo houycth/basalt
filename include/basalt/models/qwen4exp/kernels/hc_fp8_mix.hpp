@@ -21,9 +21,11 @@ bool hc_fp8_mix_ok();
 inline constexpr int kHcFp8StreamColumns = 1;
 /// The widest window whose routed-expert combine is folded into combine_stream_encode (at most kHcFp8CombineColumns).
 inline constexpr int kHcFp8CombineColumns = 4;
-/// The E4M3 copy of the BF16 matrix `w` (codes [rows][cols], BF16 row scales [rows]), on the current device.  A no-op
-/// where the chain does not run (hc_fp8_mix_ok() false).
-void hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales);
+/// The E4M3 copy of the BF16 matrix `w` (codes [rows][cols], BF16 row scales [rows]), on the current device.
+/// Allocates the device's reads scratch on first registration; returns false without registering `w` if the current
+/// device has no VRAM for it (clearing the CUDA error state).  Where the chain does not run (hc_fp8_mix_ok() false,
+/// compute capability below 12) this is a no-op that returns true: the loader builds an 8-bit copy of the same rows.
+bool hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales);
 /// The device memory a card's first registered copy allocates for the reads' scratch.
 std::uint64_t hc_fp8_mix_scratch_bytes();
 /// Whether `w` has a registered copy.
