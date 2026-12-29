@@ -513,7 +513,9 @@ void test_idle_image_short_ram(const std::string& dir, bool pool, int queue_mib)
         e.run_gen(32, make_tokens(1024, 11));
         const auto live = e.rt->live;
         e.rt->bs.resize(1);
-        const bool queues_image = pool && queue_mib > 0;
+        // The fork's queue semantics take one image over the cap when nothing waits behind the writer, so the pool's
+        // image route queues it even with queue_mib 0; the idle-slot route keeps an Image-mode conversation in VRAM.
+        const bool queues_image = pool;
         if (pool) CHECK(e.rt->pool_park(-1, true) == queues_image);
         else (void) e.rt->park_idle_slot(-1);
         e.rt->disk.flush();
