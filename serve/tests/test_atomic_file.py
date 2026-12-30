@@ -30,7 +30,8 @@ class AtomicTempFile(unittest.TestCase):
             with os.fdopen(fd, "wb") as f:
                 f.write(b"ok")
             p = Path(tmp)
-            self.assertEqual(p.parent, self.root.resolve())
+            # TEMP may be an 8.3 short path on Windows; resolve both sides so the same directory compares equal
+            self.assertEqual(p.parent.resolve(), self.root.resolve())
             self.assertTrue(p.name.startswith(".basalt-test-"))
             self.assertTrue(p.name.endswith(".tmp"))
             self.assertEqual(p.read_bytes(), b"ok")
