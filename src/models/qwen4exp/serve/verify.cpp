@@ -383,7 +383,9 @@ int Engine::init_verify() {
     for (int st = 1; st < n_stages; ++st) {
         const int side = st;
         stage_ver(st).graph_room = [this, side](uint64_t bytes, std::string& e) { return graph_room_side(kv_side(side), bytes, e); };
-        stage_verb(st).graph_room = [this, side](uint64_t bytes, std::string& e) { return graph_room_side(kv_side(side), bytes, e); };
+        stage_verb(st).graph_room = [this, side](uint64_t bytes, std::string& e) {
+            return graph_room_side(kv_side(side), bytes, e, "batch window graphs", nullptr, 0, -1, false);
+        };
     }
     // the pool the verify windows call: with a layer split, the wrapper that routes each layer to its stage
     win_pool_fn = n_stages > 1 ? &drive_pool_split : &drive_pool_multi;
@@ -394,7 +396,9 @@ int Engine::init_verify() {
 int Engine::capture_windows() {
 
     ver.graph_room = [this](uint64_t bytes, std::string& e) { return graph_room(bytes, e); };
-    ver_b.graph_room = [this](uint64_t bytes, std::string& e) { return graph_room(bytes, e); };
+    ver_b.graph_room = [this](uint64_t bytes, std::string& e) {
+        return graph_room(bytes, e, "batch window graphs", nullptr, false);
+    };
     // every solo window width's graph is captured before READY, not by the first request that needs it. In pooled mode
     // (any slot sessions) the home session's solo set is never executed: warm_solo_graphs() captures slot 0's view set
     // directly, and if warm_solo_graphs cannot enter (adapter/peer checks) the first request captures its set on demand
